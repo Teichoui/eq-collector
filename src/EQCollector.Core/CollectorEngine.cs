@@ -21,6 +21,13 @@ public sealed class CollectorEngine : IDisposable
 
     private readonly EQStreamReader _reader;
     private readonly AaFinder _aa;
+    private readonly RecipeFinder _recipes = new();
+    private readonly Dictionary<uint, string> _recipesOnDisk = new();    // lines already in recipes.jsonl
+    private bool _recipesDirty;
+    private bool _recipesLoadFailed;
+    private bool _recipesDamaged;                        // recipes.jsonl held a line that is not valid JSON (dropped on the next write)
+    private bool _recipesBackupMade;
+    private long _recipesNextAutoSave;
     private readonly ClientStrings _strings;
     private readonly Dictionary<long, ItemRecord> _items = new();    // this run
     private readonly HashSet<long> _onDisk = new();                   // ids already in items.jsonl
@@ -52,6 +59,9 @@ public sealed class CollectorEngine : IDisposable
     public int AaCount => _aa.Count;
     public ushort? AaOpcode => _aa.Opcode;
     public bool AaBit64 => _aa.Bit64;
+    public int RecipeCount => _recipes.Count;
+    public ushort? RecipeOpcode => _recipes.ReplyOpcode;
+    public ushort? RecipeDetailsOpcode => _recipes.DetailsOpcode;
 
     /// <summary>Keep each new item (and the ranks' changes) for <see cref="TakeUpload"/>; set when uploading to the website.</summary>
     public bool CollectForUpload { get; set; }
@@ -68,6 +78,7 @@ public sealed class CollectorEngine : IDisposable
 
     public event Action<ItemRecord>? ItemFound;
     public event Action<AaRecord>? AaFound;
+    public event Action<RecipeRecord>? RecipeFound;
 
     /// <summary>Something went wrong that did not stop the capture (a file could not be written, a handler threw).</summary>
     public event Action<string>? Error;
@@ -82,6 +93,7 @@ public sealed class CollectorEngine : IDisposable
         _reader = new EQStreamReader(OnApp) { OnCallbackError = ex => Report("A handler failed: " + ex.Message), AcceptSessionsInProgress = sessionsInProgress };
         LoadExistingItemIds();
         LoadExistingAa();
+        LoadExistingRecipes();
     }
 
     private string ItemsPath => Path.Combine(OutputFolder, "items.jsonl");
@@ -244,6 +256,14 @@ public sealed class CollectorEngine : IDisposable
             _aaDirty = true;
             AaFound?.Invoke(rank);
         }
+        bool hadRecipeType = _recipes.ReplyOpcode != null;
+        var recipe = _recipes.OnPacket(p);
+        if (!hadRecipeType && _recipes.ReplyOpcode != null) _log?.Invoke($"Recipe packets found (application opcode 0x{_recipes.ReplyOpcode:x})");
+        if (recipe != null)
+        {
+            _recipesDirty = true;
+            RecipeFound?.Invoke(recipe);
+        }
         MaybeAutoSaveAa();
     }
 
@@ -272,6 +292,7 @@ public sealed class CollectorEngine : IDisposable
     /// must not call it while a packet is being fed.</summary>
     public void MaybeAutoSaveAa()
     {
+        MaybeAutoSaveRecipes();
         if (!AutoSaveAa || !_aaDirty) return;
         long now = Now();
         if (now < _aaNextAutoSave) return;
@@ -400,6 +421,114 @@ public sealed class CollectorEngine : IDisposable
             return 0;
         }
     }
+
+    private string RecipesPath => Path.Combine(OutputFolder, "recipes.jsonl");
+
+    /// <summary>Reads the recipes already in recipes.jsonl so a flush adds to them instead of replacing them.</summary>
+    private void LoadExistingRecipes()
+    {
+        if (!File.Exists(RecipesPath)) return;
+        int damaged = 0;
+        try
+        {
+            foreach (var line in File.ReadLines(RecipesPath))
+            {
+                if (line.Length == 0) continue;
+                try
+                {
+                    using var doc = JsonDocument.Parse(line);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("recipe_id", out var id) && id.TryGetUInt32(out var value)) _recipesOnDisk[value] = line;
+                    else damaged++;
+                }
+                catch (JsonException)
+                {
+                    damaged++;
+                }
+            }
+            _recipesDamaged = damaged > 0;
+            if (damaged > 0) Report($"{damaged:N0} damaged line(s) in recipes.jsonl are left out; the original is copied to a .damaged file before it is rewritten.");
+            if (_recipesOnDisk.Count > 0) _log?.Invoke($"{_recipesOnDisk.Count:N0} recipes are already in recipes.jsonl; this run's recipes will be added to them.");
+        }
+        catch (IOException ex)
+        {
+            _recipesLoadFailed = true;         // a partial read must never be written back over the original
+            _recipesOnDisk.Clear();
+            Report("Could not read the existing recipes.jsonl: " + ex.Message + ". It will not be replaced; this run's recipes are saved to recipes.partial.jsonl.");
+        }
+    }
+
+    public static Dictionary<string, object?> RecipeToDictionary(RecipeRecord r) => new()
+    {
+        ["recipe_id"] = r.RecipeId, ["name"] = r.Name, ["trivial"] = r.Trivial, ["component_count"] = r.ComponentCount,
+        ["object_type"] = r.ObjectType, ["container_item_id"] = r.SomeId,
+        ["components"] = r.Components.Select(c => new Dictionary<string, object> { ["item_id"] = c.ItemId, ["icon"] = c.Icon, ["name"] = c.Name, ["count"] = c.Count }).ToList(),
+    };
+
+    /// <summary>Saves recipes.jsonl when recipes have arrived since the last write and the interval has passed.</summary>
+    private void MaybeAutoSaveRecipes()
+    {
+        if (!AutoSaveAa || !_recipesDirty) return;
+        long now = Now();
+        if (now < _recipesNextAutoSave) return;
+        if (FlushRecipes() == 0) _recipesNextAutoSave = now + (long)(AutoSaveRetry.TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
+    }
+
+    /// <summary>
+    /// Writes recipes.jsonl: the recipes already in the file plus this run's (this run's win for a recipe both have, except
+    /// that ingredients already on file are kept when this run did not see them). The swap is atomic. Returns how many
+    /// recipes the file holds (0 when nothing was written).
+    /// </summary>
+    public int FlushRecipes()
+    {
+        var path = _recipesLoadFailed ? Path.Combine(OutputFolder, "recipes.partial.jsonl") : RecipesPath;
+        var temp = path + ".tmp";
+
+        if (_recipes.Count == 0) return 0;      // nothing found this run: the file stays exactly as it is
+
+        var merged = new Dictionary<uint, string>(_recipesOnDisk);
+        foreach (var r in _recipes.Records)
+        {
+            var dict = RecipeToDictionary(r);
+            if (r.Components.Count == 0 && _recipesOnDisk.TryGetValue(r.RecipeId, out var oldLine))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(oldLine);
+                    if (doc.RootElement.TryGetProperty("components", out var comps) && comps.ValueKind == JsonValueKind.Array && comps.GetArrayLength() > 0) dict["components"] = JsonSerializer.Deserialize<object>(comps.GetRawText());
+                }
+                catch (JsonException)
+                {
+                }
+            }
+            merged[r.RecipeId] = JsonSerializer.Serialize(dict, JsonOptions);
+        }
+        if (merged.Count == 0) return 0;
+
+        try
+        {
+            using (var w = new StreamWriter(temp, false, new UTF8Encoding(false)))
+            {
+                foreach (var key in merged.Keys.OrderBy(k => k)) w.WriteLine(merged[key]);
+            }
+            if (_recipesDamaged && !_recipesBackupMade && !_recipesLoadFailed && File.Exists(path))
+            {
+                try { File.Copy(path, path + $".damaged-{DateTime.Now:yyyyMMdd-HHmmss}", overwrite: false); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* not worth stopping the save */ }
+                _recipesBackupMade = true;
+            }
+            File.Move(temp, path, overwrite: true);
+            foreach (var (key, line) in merged) _recipesOnDisk[key] = line;
+            _recipesDirty = false;
+            _recipesNextAutoSave = Now() + (long)(AutoSaveInterval.TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
+            return merged.Count;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Report($"Cannot write {path}: {ex.Message}");
+            try { File.Delete(temp); } catch (Exception) { /* the temporary file is only a leftover */ }
+            return 0;
+        }
+    }
     public void Close()
     {
         try
@@ -449,12 +578,14 @@ public sealed class CollectorEngine : IDisposable
                 if (engine.Packets % 20000 == 0) progress?.Invoke(engine.Packets);
             }
             engine.FlushAa();
+            engine.FlushRecipes();
             engine.Close();
             return engine;
         }
         catch
         {
-            engine.FlushAa();                // keep what was found before the run was cancelled or failed
+            engine.FlushAa();
+            engine.FlushRecipes();           // keep what was found before the run was cancelled or failed
             engine.Dispose();                // and release items.jsonl
             throw;
         }

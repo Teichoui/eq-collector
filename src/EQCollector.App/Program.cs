@@ -85,7 +85,7 @@ internal static class Program
         {
             var engine = CollectorEngine.ProcessFile(file, outDir, strings, Console.WriteLine, n => Console.Write($"\r{n:N0} packets"));
             Console.WriteLine();
-            Console.WriteLine($"{engine.Packets:N0} packets, {engine.ItemCount:N0} items, {engine.AaCount:N0} AA ranks -> {outDir}");
+            Console.WriteLine($"{engine.Packets:N0} packets, {engine.ItemCount:N0} items, {engine.AaCount:N0} AA ranks, {engine.RecipeCount:N0} recipes -> {outDir}");
             return args.Contains("--upload") ? UploadFolder(args, outDir) : 0;
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)

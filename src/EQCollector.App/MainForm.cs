@@ -348,7 +348,7 @@ public sealed class MainForm : Form
             {
                 var engine = CollectorEngine.ProcessFile(path, outDir, strings, Log, n => Volatile.Write(ref _fileProgress, n), token);
                 lock (_engineLock) { _engine = engine; _engineClosed = true; }   // ProcessFile already flushed and closed it
-                Log($"Done: {engine.Packets:N0} packets, {engine.ItemCount:N0} items, {engine.AaCount:N0} AA ranks. Saved to {outDir}");
+                Log($"Done: {engine.Packets:N0} packets, {engine.ItemCount:N0} items, {engine.AaCount:N0} AA ranks, {engine.RecipeCount:N0} recipes. Saved to {outDir}");
                 if (uploadAfter) UploadFolderQuietly(outDir, upServer, upToken, token);
             }
             catch (OperationCanceledException)
@@ -394,6 +394,7 @@ public sealed class MainForm : Form
         var engine = new CollectorEngine(_out.Text.Trim(), LoadStrings(), Log);
         engine.ItemFound += item => Log($"Item: {item.Name} ({item.Id})");
         engine.AaFound += aa => { if (aa.Rank == 1) Log($"AA: id {aa.AaId} (rank 1 of {aa.MaxRank})"); };
+        engine.RecipeFound += r => { if (_engine?.RecipeCount is int n && (n <= 5 || n % 100 == 0)) Log($"Recipe: {r.Name} (id {r.RecipeId}, trivial {r.Trivial}{(r.Components.Count > 0 ? $", {r.Components.Count} ingredients" : "")})"); };
         return engine;
     }
 
@@ -413,7 +414,8 @@ public sealed class MainForm : Form
                 try
                 {
                     int n = _engine.FlushAa();
-                    Log($"Stopped. {_engine.ItemCount:N0} items, {n:N0} AA ranks saved to {_engine.OutputFolder}");
+                    int recipes = _engine.FlushRecipes();
+                    Log($"Stopped. {_engine.ItemCount:N0} items, {n:N0} AA ranks{(recipes > 0 ? $", {recipes:N0} recipes" : "")} saved to {_engine.OutputFolder}");
                 }
                 finally
                 {
@@ -434,6 +436,8 @@ public sealed class MainForm : Form
             if (_engine == null) return;
             int n = _engine.FlushAa();     // a write problem is logged by the engine and gives 0
             if (n > 0) Log($"Saved {n:N0} AA ranks to {Path.Combine(_engine.OutputFolder, "aa.jsonl")}");
+            int recipes = _engine.FlushRecipes();
+            if (recipes > 0) Log($"Saved {recipes:N0} recipes to {Path.Combine(_engine.OutputFolder, "recipes.jsonl")}");
         }
     }
 
@@ -646,7 +650,7 @@ public sealed class MainForm : Form
                     _engine.CollectForUpload = false;                                  // the website refused the token: stop keeping copies of every item
                     _engine.TakeUpload();
                 }
-                _stats.Text = $"Packets {_engine.Packets:N0}  |  Sessions {_engine.Sessions:N0}  |  Game packets {_engine.AppPackets:N0}  |  Items {_engine.ItemCount:N0}  |  AA ranks {_engine.AaCount:N0}  |  AA type {(_engine.AaOpcode is { } op ? "0x" + op.ToString("x") : "not seen")}" + UploadStats();
+                _stats.Text = $"Packets {_engine.Packets:N0}  |  Sessions {_engine.Sessions:N0}  |  Game packets {_engine.AppPackets:N0}  |  Items {_engine.ItemCount:N0}  |  AA ranks {_engine.AaCount:N0}  |  Recipes {_engine.RecipeCount:N0}  |  AA type {(_engine.AaOpcode is { } op ? "0x" + op.ToString("x") : "not seen")}" + UploadStats();
                 if (_capture != null && !_sessionHintShown && _engine.Packets > 0 && _engine.Sessions == 0 && DateTime.Now - _liveStarted > TimeSpan.FromSeconds(30))
                 {
                     _sessionHintShown = true;
