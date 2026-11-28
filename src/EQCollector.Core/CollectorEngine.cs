@@ -28,8 +28,6 @@ public sealed class CollectorEngine : IDisposable
     private string _recipesFallbackName = "recipes.partial.jsonl";     // where this run's recipes go while recipes.jsonl cannot be read
     private HashSet<string> _partialsIncluded = new(StringComparer.OrdinalIgnoreCase);   // fallback files read inside the current save lock; deleted only once recipes.jsonl holds them
     private readonly HashSet<string> _partialsAnnounced = new(StringComparer.OrdinalIgnoreCase);   // fallback files already mentioned in the log
-    private readonly Dictionary<uint, (string Meta, string Components)> _ownCommitted = new();       // this run's own record per recipe as last written (search data, ingredients), so a later save does not replay it over newer data
-    private readonly Dictionary<uint, string> _orphanCommitted = new();    // the same for ingredient lists applied to recipes searched before capture started
     private bool _recipesDamaged;                        // recipes.jsonl held a line that is not valid JSON (dropped on the next write)
     private bool _recipesBackupMade;
     private long _recipesNextAutoSave;
@@ -472,13 +470,12 @@ public sealed class CollectorEngine : IDisposable
         FoldInRecipePartialFiles();              // recipes.jsonl can be written again: fallback files from earlier runs are folded in
     }
 
-    /// <summary>Folds recipes from fallback files left by earlier runs (or by another run, inside the save lock) into what is on disk.
-    /// Only a file that was read in full is remembered, and only those are deleted once recipes.jsonl holds them.</summary>
+    /// <summary>Folds recipes from the fallback files into what is on disk, as they are now. Only a file that was read in full is
+    /// remembered, and only those are deleted once recipes.jsonl holds them. Which copy of a recipe wins is decided by
+    /// <see cref="MergeRecipeLines"/> from what each copy says about when it was captured, never by which file it came from.</summary>
     private void FoldInRecipePartialFiles()
     {
         _partialsIncluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        // Fallback files, oldest first.
-        var read = new List<(string File, Dictionary<uint, string> Lines)>();
         IEnumerable<string> files;
         try
         {
@@ -493,31 +490,12 @@ public sealed class CollectorEngine : IDisposable
             try
             {
                 var lines = ReadRecipeLines(file, out _);
-                read.Add((file, lines));
+                foreach (var (id, line) in lines) _recipesOnDisk[id] = MergeRecipeLines(_recipesOnDisk.GetValueOrDefault(id), line);
                 if (_partialsIncluded.Add(file) && _partialsAnnounced.Add(file)) _log?.Invoke($"{lines.Count:N0} recipes from {Path.GetFileName(file)} will be merged into recipes.jsonl.");
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                // left alone and not deleted: it is merged next time
-            }
-        }
-
-        // Whichever was written last wins. A fallback file written after recipes.jsonl last changed holds captures recipes.jsonl has
-        // never seen (made while it could not be read), so its records replace the main file's, keeping ingredients the newer record
-        // lacks. One written before it is a leftover that was already merged and survived a failed delete (the save that merged it
-        // wrote recipes.jsonl afterwards), and must not roll back later saves: it only fills in what recipes.jsonl does not have.
-        DateTime mainWritten;
-        try { mainWritten = File.Exists(RecipesPath) ? File.GetLastWriteTimeUtc(RecipesPath) : DateTime.MinValue; }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { mainWritten = DateTime.MaxValue; }      // cannot tell: the main file wins
-        foreach (var (file, lines) in read)
-        {
-            bool newerThanMain;
-            try { newerThanMain = File.GetLastWriteTimeUtc(file) > mainWritten; }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { newerThanMain = false; }
-            foreach (var (id, line) in lines)
-            {
-                if (!_recipesOnDisk.TryGetValue(id, out var current)) _recipesOnDisk[id] = line;
-                else _recipesOnDisk[id] = newerThanMain ? MergeRecipeLines(current, line) : MergeRecipeLines(line, current);
+                // left alone and not deleted: it is merged next time, whatever was saved in between
             }
         }
     }
@@ -549,64 +527,78 @@ public sealed class CollectorEngine : IDisposable
         return loaded;
     }
 
-    /// <summary>The newer line for a recipe, keeping the ingredients of the older one when the newer line has none.</summary>
-    private static string MergeRecipeLines(string? older, string newer)
+    /// <summary>
+    /// Combines two copies of one recipe. Every saved line says when its search data (<c>captured_at</c>) and its ingredient list
+    /// (<c>components_at</c>) were captured, and each part comes from whichever copy captured it later; a copy with no time
+    /// (written by an older version) counts as oldest, and an ingredient list never loses to an empty one. On a tie the first
+    /// copy (what is already on file) stays. This is the one rule used wherever two copies meet -- recipes.jsonl, a fallback file,
+    /// this run's own record -- so the result does not depend on which was saved first, which run saved it, or whether a file was
+    /// deleted: the same set of copies always combines to the same recipe.
+    /// </summary>
+    private static string MergeRecipeLines(string? onFile, string incoming)
     {
-        if (older == null) return newer;
+        if (onFile == null || onFile == incoming) return incoming;
         try
         {
-            using var newDoc = JsonDocument.Parse(newer);
-            if (newDoc.RootElement.TryGetProperty("components", out var mine) && mine.ValueKind == JsonValueKind.Array && mine.GetArrayLength() > 0) return newer;
-            using var oldDoc = JsonDocument.Parse(older);
-            if (!oldDoc.RootElement.TryGetProperty("components", out var theirs) || theirs.ValueKind != JsonValueKind.Array || theirs.GetArrayLength() == 0) return newer;
-            var dict = JsonSerializer.Deserialize<Dictionary<string, object?>>(newer)!;
-            dict["components"] = JsonSerializer.Deserialize<object>(theirs.GetRawText());
+            using var a = JsonDocument.Parse(onFile);
+            using var b = JsonDocument.Parse(incoming);
+            double searchA = Stamp(a, "captured_at"), searchB = Stamp(b, "captured_at");
+            double listA = Stamp(a, "components_at"), listB = Stamp(b, "components_at");
+            bool hasA = HasComponents(a), hasB = HasComponents(b);
+
+            bool searchFromB = searchB > searchA;
+            bool listFromB = hasA == hasB ? listB > listA : hasB;
+            if (!searchFromB && !listFromB) return onFile;
+            if (searchFromB && listFromB) return incoming;
+
+            // the parts come from different copies: the search data of one with the ingredients of the other
+            var searchSource = searchFromB ? b : a;
+            var listSource = listFromB ? b : a;
+            var dict = JsonSerializer.Deserialize<Dictionary<string, object?>>(searchSource.RootElement.GetRawText())!;
+            dict["components"] = JsonSerializer.Deserialize<object>(listSource.RootElement.GetProperty("components").GetRawText());
+            dict["components_at"] = listFromB ? listB : listA;
             return JsonSerializer.Serialize(dict, JsonOptions);
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
         {
-            return newer;
+            return onFile;          // a copy that cannot be read does not replace one that can
         }
     }
 
-    /// <summary>Ingredient lists seen for recipes whose search reply was not seen this run (the search was made before capture
-    /// started), applied to the recipe's line already on disk. Only those not already written by this run are returned, each with
-    /// a signature of the ingredient list so it can be marked as written after a successful save.</summary>
-    private Dictionary<uint, (string Line, string Signature)> OrphanDetailUpdates()
+    private static double Stamp(JsonDocument doc, string name) =>
+        doc.RootElement.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var x) ? x : 0;
+
+    private static bool HasComponents(JsonDocument doc) =>
+        doc.RootElement.TryGetProperty("components", out var c) && c.ValueKind == JsonValueKind.Array && c.GetArrayLength() > 0;
+
+    /// <summary>Ingredient lists seen for recipes whose search reply was not seen this run (the search was made before capture started),
+    /// as lines to combine with the recipe's line already on disk. The line is that recipe's own line with the new list and the time
+    /// the list was captured; its search data is left as it is.</summary>
+    private Dictionary<uint, string> OrphanIncomingLines()
     {
-        var updates = new Dictionary<uint, (string, string)>();
+        var lines = new Dictionary<uint, string>();
         foreach (var (id, parts) in _recipes.OrphanDetails)
         {
-            if (parts.Count == 0 || !_recipesOnDisk.TryGetValue(id, out var line)) continue;
+            if (parts.Count == 0 || !_recipesOnDisk.TryGetValue(id, out var onFile)) continue;
             try
             {
-                var components = parts.Select(c => new Dictionary<string, object> { ["item_id"] = c.ItemId, ["icon"] = c.Icon, ["name"] = c.Name, ["count"] = c.Count }).ToList();
-                var signature = JsonSerializer.Serialize(components, JsonOptions);
-                if (_orphanCommitted.TryGetValue(id, out var written) && written == signature) continue;      // already saved by this run
-                var dict = JsonSerializer.Deserialize<Dictionary<string, object?>>(line)!;
-                dict["components"] = components;
-                updates[id] = (JsonSerializer.Serialize(dict, JsonOptions), signature);
+                var dict = JsonSerializer.Deserialize<Dictionary<string, object?>>(onFile)!;
+                dict["components"] = parts.Select(c => new Dictionary<string, object> { ["item_id"] = c.ItemId, ["icon"] = c.Icon, ["name"] = c.Name, ["count"] = c.Count }).ToList();
+                dict["components_at"] = _recipes.OrphanDetailTime(id);
+                lines[id] = JsonSerializer.Serialize(dict, JsonOptions);
             }
             catch (JsonException)
             {
             }
         }
-        return updates;
-    }
-
-    /// <summary>A recipe's search data and its ingredient list as separate signatures, so a change to one can be saved without rewriting the other.</summary>
-    private static (string Meta, string Components) OwnSignature(RecipeRecord r)
-    {
-        var dict = RecipeToDictionary(r);
-        var components = dict["components"];
-        dict.Remove("components");
-        return (JsonSerializer.Serialize(dict, JsonOptions), JsonSerializer.Serialize(components, JsonOptions));
+        return lines;
     }
 
     public static Dictionary<string, object?> RecipeToDictionary(RecipeRecord r) => new()
     {
         ["recipe_id"] = r.RecipeId, ["name"] = r.Name, ["trivial"] = r.Trivial, ["component_count"] = r.ComponentCount,
         ["object_type"] = r.ObjectType, ["container_item_id"] = r.SomeId,
+        ["captured_at"] = r.CapturedAt, ["components_at"] = r.ComponentsCapturedAt,
         ["components"] = r.Components.Select(c => new Dictionary<string, object> { ["item_id"] = c.ItemId, ["icon"] = c.Icon, ["name"] = c.Name, ["count"] = c.Count }).ToList(),
     };
 
@@ -620,9 +612,8 @@ public sealed class CollectorEngine : IDisposable
     }
 
     /// <summary>
-    /// Writes recipes.jsonl: the recipes already in the file plus this run's (this run's win for a recipe both have, except
-    /// that ingredients already on file are kept when this run did not see them). The swap is atomic. Returns how many
-    /// recipes the file holds (0 when nothing was written).
+    /// Writes recipes.jsonl: the recipes on file combined with this run's by <see cref="MergeRecipeLines"/> (the newer capture of each
+    /// part wins). The swap is atomic. Returns how many recipes the file holds (0 when nothing was written).
     /// </summary>
     public int FlushRecipes()
     {
@@ -631,8 +622,8 @@ public sealed class CollectorEngine : IDisposable
             if (_recipes.Count == 0 && _recipes.OrphanDetails.Count == 0) return 0;      // nothing found this run: the file stays exactly as it is
 
             // Another run (the window and a --file import, or two imports) may share this results folder. Saves are serialised
-            // with a lock file, and the current recipes.jsonl is re-read inside the lock, so a recipe another run saved after this
-            // one started is kept and not replaced by this run's older snapshot.
+            // with a lock file, and the files are re-read inside the lock, so what another run saved since this one started is
+            // combined with this run's records and not replaced by an older snapshot.
             using var gate = OpenResultsLock();
             if (gate == null)
             {
@@ -643,7 +634,7 @@ public sealed class CollectorEngine : IDisposable
             if (!RefreshRecipesFromDisk())
             {
                 RecipeWriteFailed = true;
-                return 0;      // recipes.jsonl cannot be read right now: it is left exactly as it is
+                return 0;      // the recipe files cannot be read right now: they are left exactly as they are
             }
 
             // A recipes.jsonl that held damaged lines is copied aside before it is rewritten without them. If that copy cannot be
@@ -668,30 +659,17 @@ public sealed class CollectorEngine : IDisposable
                 }
             }
 
-            // Only what this run has not written yet is applied on top of the current file. A record this run already saved is not
-            // replayed: another run may have saved newer data for the same recipe since, and that must win.
-            var orphanUpdates = OrphanDetailUpdates();
-            var pendingOwn = new Dictionary<uint, (string Meta, string Components, bool ComponentsOnly, bool MetaOnly)>();
+            // This run's records are combined with what is on file. A record that is older than the file's copy changes nothing, so
+            // every record can be offered at every save: there is nothing to track as already saved.
+            var merged = new Dictionary<uint, string>(_recipesOnDisk);
+            foreach (var (id, line) in OrphanIncomingLines()) merged[id] = MergeRecipeLines(merged.GetValueOrDefault(id), line);
             foreach (var r in _recipes.Records)
-            {
-                var (meta, comps) = OwnSignature(r);
-                if (_ownCommitted.TryGetValue(r.RecipeId, out var written))
-                {
-                    if (written.Meta == meta && written.Components == comps) continue;
-                    // Only the ingredients changed since this run saved the recipe: apply just those to the row as it is now, so search
-                    // data another run saved in between (a correction) is not rewritten with this run's older copy.
-                    // ...and the other way round: when only the search data changed, the ingredients now on file are kept.
-                    pendingOwn[r.RecipeId] = (meta, comps, written.Meta == meta, written.Components == comps);
-                    continue;
-                }
-                pendingOwn[r.RecipeId] = (meta, comps, false, false);
-            }
+                merged[r.RecipeId] = MergeRecipeLines(merged.GetValueOrDefault(r.RecipeId), JsonSerializer.Serialize(RecipeToDictionary(r), JsonOptions));
+
+            bool changed = merged.Count != _recipesOnDisk.Count || merged.Any(kv => !_recipesOnDisk.TryGetValue(kv.Key, out var onFile) || onFile != kv.Value);
             bool foldedFallbacks = !_recipesLoadFailed && _partialsIncluded.Count > 0;      // recipes.jsonl is to take over what they hold
-            if (pendingOwn.Count == 0 && orphanUpdates.Count == 0 && !foldedFallbacks)
+            if (!changed && !foldedFallbacks)
             {
-                // Ingredient lists whose recipe is on file only in an unreadable recipes.jsonl cannot be applied yet. That is not "nothing
-                // to save": they stay pending and the save is reported as failed. (With a readable folder and no matching recipe they
-                // are skipped, because there is no name or trivial to write the recipe with.)
                 if (HasUnappliedIngredients())
                 {
                     RecipeWriteFailed = true;
@@ -701,40 +679,6 @@ public sealed class CollectorEngine : IDisposable
                 _recipesDirty = false;                 // everything this run found is already in the file
                 RecipeWriteFailed = false;
                 return _recipesOnDisk.Count;
-            }
-
-            var merged = new Dictionary<uint, string>(_recipesOnDisk);
-            foreach (var (id, update) in orphanUpdates) merged[id] = update.Line;      // ingredients of recipes searched before capture started
-            foreach (var r in _recipes.Records)
-            {
-                if (!pendingOwn.TryGetValue(r.RecipeId, out var pending)) continue;
-                if (pending.ComponentsOnly && r.Components.Count > 0 && merged.TryGetValue(r.RecipeId, out var currentRow))
-                {
-                    try
-                    {
-                        var row = JsonSerializer.Deserialize<Dictionary<string, object?>>(currentRow)!;
-                        row["components"] = RecipeToDictionary(r)["components"];
-                        merged[r.RecipeId] = JsonSerializer.Serialize(row, JsonOptions);
-                        continue;
-                    }
-                    catch (JsonException)
-                    {
-                        // the row on file cannot be edited: fall through and write this run's whole record
-                    }
-                }
-                var dict = RecipeToDictionary(r);
-                if ((r.Components.Count == 0 || pending.MetaOnly) && merged.TryGetValue(r.RecipeId, out var oldLine))
-                {
-                    try
-                    {
-                        using var doc = JsonDocument.Parse(oldLine);
-                        if (doc.RootElement.TryGetProperty("components", out var comps) && comps.ValueKind == JsonValueKind.Array && comps.GetArrayLength() > 0) dict["components"] = JsonSerializer.Deserialize<object>(comps.GetRawText());
-                    }
-                    catch (JsonException)
-                    {
-                    }
-                }
-                merged[r.RecipeId] = JsonSerializer.Serialize(dict, JsonOptions);
             }
             if (merged.Count == 0) return 0;
 
@@ -757,15 +701,13 @@ public sealed class CollectorEngine : IDisposable
                 }
 
                 foreach (var (key, line) in merged) _recipesOnDisk[key] = line;
-                foreach (var (id, own) in pendingOwn) _ownCommitted[id] = (own.Meta, own.Components);     // written: not replayed by later saves
-                foreach (var (id, update) in orphanUpdates) _orphanCommitted[id] = update.Signature;
                 if (!_recipesLoadFailed)
                 {
                     // Deleted only if it was read in full inside this save lock, so what another run wrote there is never dropped.
                     foreach (var file in _partialsIncluded.ToList())
                     {
                         try { File.Delete(file); _partialsIncluded.Remove(file); }
-                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* merged again next time, and recipes.jsonl wins over it */ }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* merged again next time: the same copies combine to the same result */ }
                     }
                 }
                 _recipesNextAutoSave = Now() + (long)(AutoSaveInterval.TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
@@ -794,7 +736,7 @@ public sealed class CollectorEngine : IDisposable
     /// <summary>Ingredient lists found for recipes that are on file only in a recipes.jsonl that cannot be read right now, so they have
     /// nowhere to be applied yet. With a readable folder and no matching recipe they are simply skipped (there is no name or trivial to write).</summary>
     private bool HasUnappliedIngredients() =>
-        _recipesLoadFailed && _recipes.OrphanDetails.Any(o => o.Value.Count > 0 && !_orphanCommitted.ContainsKey(o.Key) && !_recipesOnDisk.ContainsKey(o.Key));
+        _recipesLoadFailed && _recipes.OrphanDetails.Any(o => o.Value.Count > 0 && !_recipesOnDisk.ContainsKey(o.Key));
 
     /// <summary>True when the last attempt to save recipes failed (as opposed to there being nothing to save). A command-line run uses it for its exit code.</summary>
     public bool RecipeWriteFailed { get; private set; }
@@ -827,13 +769,14 @@ public sealed class CollectorEngine : IDisposable
     }
 
     /// <summary>While recipes.jsonl cannot be read, every run saves to a fallback file. Two runs that started together share one, so the
-    /// fallback files are re-read inside the save lock too and what another run saved there is kept. False when one cannot be read now.</summary>
+    /// fallback files are re-read inside the save lock too and what another run saved there is kept. False when the one this run will
+    /// write cannot be read now; an unreadable fallback this run will not write is left out and stays as it is.</summary>
     private bool RefreshRecipesFromFallbackFiles()
     {
         try
         {
             var own = Path.GetFullPath(Path.Combine(OutputFolder, _recipesFallbackName));
-            foreach (var file in RecipePartialFiles())              // oldest first: a newer fallback wins, ingredients are kept
+            foreach (var file in RecipePartialFiles())
             {
                 Dictionary<uint, string> lines;
                 try
@@ -842,8 +785,6 @@ public sealed class CollectorEngine : IDisposable
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    // A fallback file this run is NOT going to write can simply be left out: it stays as it is. The one it is going to
-                    // replace must be read, or what another run saved there would be lost, so then the save waits and is retried.
                     if (string.Equals(Path.GetFullPath(file), own, StringComparison.OrdinalIgnoreCase))
                     {
                         Report("Cannot read the fallback recipe file to merge with it: " + ex.Message + ". It is left as it is and saved again next time.");
@@ -890,8 +831,7 @@ public sealed class CollectorEngine : IDisposable
             _recipesLoadFailed = false;            // recipes.jsonl can be read now (or is gone): this run saves to it again
             _log?.Invoke("recipes.jsonl can be read again; recipes are saved to it.");
         }
-        // The disk view is rebuilt from the files as they are now, inside the lock. Nothing is carried over from startup: a copy of a
-        // fallback file read then must not be mistaken for recipes.jsonl data, and what this run saved is in the files already.
+        // The disk view is rebuilt from the files as they are now, inside the lock. Nothing is carried over from startup.
         _recipesOnDisk.Clear();
         if (fresh != null)
         {

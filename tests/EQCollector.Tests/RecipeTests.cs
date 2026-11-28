@@ -218,8 +218,10 @@ public class RecipeTests
         return dir;
     }
 
-    private static string RecipeLine(uint id, string name, string components = "[]") =>
-        "{\"recipe_id\":" + id + ",\"name\":\"" + name + "\",\"trivial\":100,\"component_count\":3,\"object_type\":0,\"container_item_id\":0,\"components\":" + components + "}";
+    private static string RecipeLine(uint id, string name, string components = "[]", double at = 0) =>
+        "{\"recipe_id\":" + id + ",\"name\":\"" + name + "\",\"trivial\":100,\"component_count\":3,\"object_type\":0,\"container_item_id\":0,"
+        + "\"captured_at\":" + at.ToString(System.Globalization.CultureInfo.InvariantCulture) + ",\"components_at\":" + at.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        + ",\"components\":" + components + "}";
 
     [Fact]
     public void Ingredients_of_a_recipe_searched_before_capture_started_are_merged_into_the_saved_recipe()
@@ -372,10 +374,8 @@ public class RecipeTests
         {
             var newer = "[{\"item_id\":1,\"icon\":1,\"name\":\"Newer Ingredient\",\"count\":1}]";
             var older = "[{\"item_id\":2,\"icon\":2,\"name\":\"Older Ingredient\",\"count\":1}]";
-            File.WriteAllLines(Path.Combine(dir, "recipes.jsonl"), new[] { RecipeLine(5, "Recipe Five", newer) });
-            File.WriteAllLines(Path.Combine(dir, "recipes.partial.jsonl"), new[] { RecipeLine(5, "Recipe Five", older), RecipeLine(6, "Only In Fallback") });
-            File.SetLastWriteTimeUtc(Path.Combine(dir, "recipes.partial.jsonl"), DateTime.UtcNow.AddHours(-1));      // merged earlier: older than recipes.jsonl
-            File.SetLastWriteTimeUtc(Path.Combine(dir, "recipes.jsonl"), DateTime.UtcNow.AddMinutes(-5));
+            File.WriteAllLines(Path.Combine(dir, "recipes.jsonl"), new[] { RecipeLine(5, "Recipe Five", newer, at: 200) });
+            File.WriteAllLines(Path.Combine(dir, "recipes.partial.jsonl"), new[] { RecipeLine(5, "Recipe Five", older, at: 100), RecipeLine(6, "Only In Fallback") });   // captured earlier: already merged once
 
             using var engine = new CollectorEngine(dir);
             engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(7, "Recipe Seven")));
@@ -558,7 +558,7 @@ public class RecipeTests
             using var b = new CollectorEngine(dir);
             a.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(5, "Recipe Five", trivial: 100)));
             Assert.Equal(1, a.FlushRecipes());
-            b.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(5, "Recipe Five", trivial: 200)));       // another run saves a correction for recipe 5
+            b.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(5, "Recipe Five", trivial: 200), time: 2));       // another run saves a correction for recipe 5, captured later
             Assert.Equal(1, b.FlushRecipes());
             Assert.Contains("\"trivial\":200", File.ReadAllText(Path.Combine(dir, "recipes.jsonl")));
 
@@ -674,10 +674,9 @@ public class RecipeTests
         {
             var oldIngredients = "[{\"item_id\":2,\"icon\":2,\"name\":\"Old Ingredient\",\"count\":1}]";
             var correctedIngredients = "[{\"item_id\":1,\"icon\":1,\"name\":\"Corrected Ingredient\",\"count\":1}]";
-            File.WriteAllLines(Path.Combine(dir, "recipes.jsonl"), new[] { RecipeLine(5, "Recipe Five", oldIngredients) });
-            File.WriteAllLines(Path.Combine(dir, "recipes.partial.jsonl"), new[] { RecipeLine(5, "Recipe Five", correctedIngredients) });   // captured while recipes.jsonl was unreadable
-            File.SetLastWriteTimeUtc(Path.Combine(dir, "recipes.jsonl"), DateTime.UtcNow.AddHours(-1));
-            File.SetLastWriteTimeUtc(Path.Combine(dir, "recipes.partial.jsonl"), DateTime.UtcNow.AddMinutes(-5));
+            File.WriteAllLines(Path.Combine(dir, "recipes.jsonl"), new[] { RecipeLine(5, "Recipe Five", oldIngredients, at: 100) });
+            File.WriteAllLines(Path.Combine(dir, "recipes.partial.jsonl"), new[] { RecipeLine(5, "Recipe Five", correctedIngredients, at: 200) });   // captured later, while recipes.jsonl was unreadable
+            File.SetLastWriteTimeUtc(Path.Combine(dir, "recipes.partial.jsonl"), DateTime.UtcNow.AddHours(-3));      // the file times do not matter: only the capture times do
 
             using var engine = new CollectorEngine(dir);
             engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(7, "Recipe Seven")));
@@ -732,10 +731,10 @@ public class RecipeTests
             using var b = new CollectorEngine(dir);
             a.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(74393, "Forlorn Wrist Armor (Sewing)", trivial: 100, count: 3)));
             Assert.Equal(1, a.FlushRecipes());
-            b.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(74393, "Forlorn Wrist Armor (Sewing)", trivial: 200, count: 3)));    // another run saves a correction
+            b.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(74393, "Forlorn Wrist Armor (Sewing)", trivial: 200, count: 3), time: 2));    // another run saves a correction, captured later
             Assert.Equal(1, b.FlushRecipes());
 
-            a.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Convert.FromHexString(RealWristArmorDetails)));                      // A now receives only the ingredients
+            a.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Convert.FromHexString(RealWristArmorDetails), time: 3));                      // A now receives only the ingredients
             Assert.Equal(1, a.FlushRecipes());
 
             var line = File.ReadAllLines(Path.Combine(dir, "recipes.jsonl")).Single();
@@ -756,11 +755,11 @@ public class RecipeTests
             a.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(74393, "Forlorn Wrist Armor (Sewing)", 510, 3, 16, 51977)));
             a.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Convert.FromHexString(RealWristArmorDetails)));
             Assert.Equal(1, a.FlushRecipes());
-            b.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(74393, "Forlorn Wrist Armor (Sewing)", 510, 3, 16, 51977)));
-            b.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Details(74393, (1, 1, "Corrected Ingredient"))));            // another run saves corrected ingredients
+            b.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(74393, "Forlorn Wrist Armor (Sewing)", 510, 3, 16, 51977), time: 2));
+            b.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Details(74393, (1, 1, "Corrected Ingredient")), time: 2));            // another run saves corrected ingredients, captured later
             Assert.Equal(1, b.FlushRecipes());
 
-            a.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(74393, "Forlorn Wrist Armor (Sewing)", 510, 3, 16, 99999)));   // A: only the container changed
+            a.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(74393, "Forlorn Wrist Armor (Sewing)", 510, 3, 16, 99999), time: 3));   // A: only the container changed, captured last
             Assert.Equal(1, a.FlushRecipes());
 
             var line = File.ReadAllLines(Path.Combine(dir, "recipes.jsonl")).Single();
@@ -784,12 +783,98 @@ public class RecipeTests
             Assert.Equal(1, engine.FlushRecipes());
             Assert.False(engine.RecipesDirty);
 
-            engine.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Details(74393, (1, 1, "Replaced Ingredient"))));   // same recipe, new list: the count of recipes does not change
+            engine.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Details(74393, (1, 1, "Replaced Ingredient")), time: 2));   // same recipe, new list, captured later: the count of recipes does not change
             Assert.True(engine.RecipesDirty);                                                                    // so autosave would never have saved it before
             Assert.Equal(1, engine.FlushRecipes());
             Assert.Contains("Replaced Ingredient", File.ReadAllText(Path.Combine(dir, "recipes.jsonl")));
         }
         finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void A_fallback_that_could_not_be_read_during_a_save_still_wins_later_by_its_capture_time()
+    {
+        var dir = TempFolder();
+        var partial = Path.Combine(dir, "recipes.partial.jsonl");
+        FileStream? gate = null;
+        try
+        {
+            var oldIngredients = "[{\"item_id\":2,\"icon\":2,\"name\":\"Old Ingredient\",\"count\":1}]";
+            var corrected = "[{\"item_id\":1,\"icon\":1,\"name\":\"Corrected Ingredient\",\"count\":1}]";
+            File.WriteAllLines(Path.Combine(dir, "recipes.jsonl"), new[] { RecipeLine(5, "Recipe Five", oldIngredients, at: 100) });
+            File.WriteAllLines(partial, new[] { RecipeLine(5, "Recipe Five", corrected, at: 300) });
+            gate = new FileStream(partial, FileMode.Open, FileAccess.Read, FileShare.None);                      // the fallback cannot be read right now
+            try { File.ReadAllText(partial); gate.Dispose(); return; }                                          // not enforced on this platform: nothing to test
+            catch (IOException) { }
+
+            using var engine = new CollectorEngine(dir);
+            engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(7, "Recipe Seven")));
+            Assert.Equal(2, engine.FlushRecipes());                                                              // an unrelated save advances recipes.jsonl past the fallback's file time
+            gate.Dispose();                                                                                      // readable again
+
+            engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(8, "Recipe Eight")));
+            Assert.Equal(3, engine.FlushRecipes());
+            var lines = File.ReadAllLines(Path.Combine(dir, "recipes.jsonl"));
+            Assert.Contains(lines, l => l.Contains("\"recipe_id\":5") && l.Contains("Corrected Ingredient") && !l.Contains("Old Ingredient"));   // its correction was captured later, so it wins
+            Assert.False(File.Exists(partial));
+        }
+        finally { gate?.Dispose(); Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void An_orphan_ingredient_list_that_gains_search_data_does_not_overwrite_a_newer_list_from_another_run()
+    {
+        var dir = TempFolder();
+        try
+        {
+            File.WriteAllLines(Path.Combine(dir, "recipes.jsonl"), new[] { RecipeLine(74393, "Forlorn Wrist Armor (Sewing)") });
+            using var a = new CollectorEngine(dir);
+            using var b = new CollectorEngine(dir);
+            a.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Convert.FromHexString(RealWristArmorDetails), time: 1));      // A: ingredients only (the search was made earlier)
+            Assert.Equal(1, a.FlushRecipes());
+            b.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(74393, "Forlorn Wrist Armor (Sewing)", 510, 3, 16, 51977), time: 2));
+            b.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Details(74393, (1, 1, "Corrected Ingredient")), time: 2));    // B captures corrected ingredients later
+            Assert.Equal(1, b.FlushRecipes());
+
+            a.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(74393, "Forlorn Wrist Armor (Sewing)", 510, 3, 16, 51977), time: 3));   // A now sees the search reply
+            Assert.Equal(1, a.FlushRecipes());
+            var line = File.ReadAllLines(Path.Combine(dir, "recipes.jsonl")).Single();
+            Assert.Contains("Corrected Ingredient", line);                  // A's own list (captured at 1) does not come back
+            Assert.DoesNotContain("Sewing Needle", line);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void The_same_copies_of_a_recipe_give_the_same_result_wherever_they_were_saved()
+    {
+        // three copies of one recipe, each captured at a different time with different search data and ingredients
+        string Copy(double at, int trivial, string ingredient) =>
+            "{\"recipe_id\":5,\"name\":\"Recipe Five\",\"trivial\":" + trivial + ",\"component_count\":1,\"object_type\":0,\"container_item_id\":0,\"captured_at\":" + at
+            + ",\"components_at\":" + at + ",\"components\":[{\"item_id\":1,\"icon\":1,\"name\":\"" + ingredient + "\",\"count\":1}]}";
+        var copies = new[] { Copy(10, 100, "First"), Copy(30, 300, "Third"), Copy(20, 200, "Second") };
+
+        var results = new HashSet<string>();
+        int[][] arrangements = { new[] { 0, 1, 2 }, new[] { 0, 2, 1 }, new[] { 1, 0, 2 }, new[] { 1, 2, 0 }, new[] { 2, 0, 1 }, new[] { 2, 1, 0 } };
+        foreach (var order in arrangements)
+        {
+            var dir = TempFolder();
+            try
+            {
+                File.WriteAllLines(Path.Combine(dir, "recipes.jsonl"), new[] { copies[order[0]] });                       // in the main file
+                File.WriteAllLines(Path.Combine(dir, "recipes.partial.jsonl"), new[] { copies[order[1]] });                // in a fallback
+                File.WriteAllLines(Path.Combine(dir, "recipes.partial-other.jsonl"), new[] { copies[order[2]] });          // in another
+                using var engine = new CollectorEngine(dir);
+                engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(99, "Unrelated")));
+                engine.FlushRecipes();
+                var line = File.ReadAllLines(Path.Combine(dir, "recipes.jsonl")).Single(l => l.Contains("\"recipe_id\":5"));
+                results.Add(line);
+                Assert.Contains("\"trivial\":300", line);                                                                 // the latest capture wins, in every arrangement
+                Assert.Contains("Third", line);
+            }
+            finally { Directory.Delete(dir, true); }
+        }
+        Assert.Single(results);                                                                                           // and the result is byte for byte the same
     }
 
     [Fact]

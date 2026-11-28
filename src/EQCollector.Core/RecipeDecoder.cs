@@ -23,7 +23,8 @@ public sealed class RecipeRecord
     public uint ObjectType { get; init; }            // the kind of container the search was made at (0 = none)
     public uint SomeId { get; init; }                // the container's item id when it is a bag
     public List<RecipeComponent> Components { get; set; } = new();
-    public double CapturedAt { get; set; }
+    public double CapturedAt { get; set; }               // when the search reply was captured (epoch seconds)
+    public double ComponentsCapturedAt { get; set; }     // when the ingredient list was captured
 }
 
 /// <summary>
@@ -165,7 +166,8 @@ public sealed class RecipeFinder
     private readonly Dictionary<ushort, List<(RecipeRecord Record, double Time)>> _replyCandidates = new();
     private readonly Dictionary<ushort, List<(uint Id, List<RecipeComponent> Parts, double Time)>> _detailCandidates = new();
     private readonly Dictionary<uint, RecipeRecord> _recipes = new();
-    private readonly Dictionary<uint, List<RecipeComponent>> _orphanDetails = new();     // ingredients of recipes whose search reply was not seen
+    private readonly Dictionary<uint, List<RecipeComponent>> _orphanDetails = new();
+    private readonly Dictionary<uint, double> _orphanTimes = new();                     // when each orphan ingredient list was captured     // ingredients of recipes whose search reply was not seen
     private ushort? _replyOpcode;
     private ushort? _detailsOpcode;
     private int _candidateCount;
@@ -182,6 +184,9 @@ public sealed class RecipeFinder
 
     /// <summary>Ingredient lists seen for recipes whose name and trivial were not (no search reply came before).</summary>
     public IReadOnlyDictionary<uint, List<RecipeComponent>> OrphanDetails => _orphanDetails;
+
+    /// <summary>When the ingredient list in <see cref="OrphanDetails"/> for a recipe was captured (epoch seconds).</summary>
+    public double OrphanDetailTime(uint recipeId) => _orphanTimes.GetValueOrDefault(recipeId);
 
     /// <summary>Called for every application packet; returns the recipe it decoded (a reply, or one a details packet completed), or null.</summary>
     public RecipeRecord? OnPacket(AppPacket p)
@@ -247,9 +252,9 @@ public sealed class RecipeFinder
                 {
                     _detailsOpcode = p.Opcode;
                     RecipeRecord? attached = null;
-                    if (_detailCandidates.TryGetValue(p.Opcode, out var early)) foreach (var c in early) AddDetails(c.Id, c.Parts);
+                    if (_detailCandidates.TryGetValue(p.Opcode, out var early)) foreach (var c in early) AddDetails(c.Id, c.Parts, c.Time);
                     ClearDetailCandidates();
-                    attached = AddDetails(id, parts);
+                    attached = AddDetails(id, parts, p.Timestamp);
                     return attached;
                 }
                 if (_candidateCount < MaxCandidates)
@@ -264,7 +269,7 @@ public sealed class RecipeFinder
                     {
                         _detailsOpcode = p.Opcode;
                         RecipeRecord? last = null;
-                        foreach (var c in list) last = AddDetails(c.Id, c.Parts) ?? last;
+                        foreach (var c in list) last = AddDetails(c.Id, c.Parts, c.Time) ?? last;
                         ClearDetailCandidates();
                         return last;
                     }
@@ -279,7 +284,7 @@ public sealed class RecipeFinder
             try
             {
                 var (id, parts) = RecipeDecoder.DecodeDetails(p.Data);
-                return AddDetails(id, parts);
+                return AddDetails(id, parts, p.Timestamp);
             }
             catch (ParseException)
             {
@@ -304,21 +309,34 @@ public sealed class RecipeFinder
     private RecipeRecord? AddReply(RecipeRecord record)
     {
         if (_recipes.Count >= MaxRecipes && !_recipes.ContainsKey(record.RecipeId)) return null;
-        if (_recipes.TryGetValue(record.RecipeId, out var old)) record.Components = old.Components;     // keep the ingredients already seen
-        else if (_orphanDetails.Remove(record.RecipeId, out var parts)) record.Components = parts;
+        if (_recipes.TryGetValue(record.RecipeId, out var old))      // keep the ingredients already seen, and when they were
+        {
+            record.Components = old.Components;
+            record.ComponentsCapturedAt = old.ComponentsCapturedAt;
+        }
+        else if (_orphanDetails.Remove(record.RecipeId, out var parts))
+        {
+            record.Components = parts;
+            record.ComponentsCapturedAt = _orphanTimes.Remove(record.RecipeId, out var at) ? at : 0;
+        }
         _recipes[record.RecipeId] = record;
         return record;
     }
 
-    private RecipeRecord? AddDetails(uint id, List<RecipeComponent> parts)
+    private RecipeRecord? AddDetails(uint id, List<RecipeComponent> parts, double time)
     {
         DetailsAccepted++;
         if (_recipes.TryGetValue(id, out var record))
         {
             record.Components = parts;
+            record.ComponentsCapturedAt = time;
             return record;
         }
-        if (_orphanDetails.Count < MaxRecipes) _orphanDetails[id] = parts;
+        if (_orphanDetails.Count < MaxRecipes || _orphanDetails.ContainsKey(id))
+        {
+            _orphanDetails[id] = parts;
+            _orphanTimes[id] = time;
+        }
         return null;
     }
 }
