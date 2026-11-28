@@ -27,6 +27,7 @@ public sealed class CollectorEngine : IDisposable
     private bool _recipesLoadFailed;
     private string _recipesFallbackName = "recipes.partial.jsonl";     // where this run's recipes go while recipes.jsonl cannot be read
     private HashSet<string> _partialsIncluded = new(StringComparer.OrdinalIgnoreCase);   // fallback files read inside the current save lock; deleted only once recipes.jsonl holds them
+    private readonly HashSet<string> _partialsAnnounced = new(StringComparer.OrdinalIgnoreCase);   // fallback files already mentioned in the log
     private readonly Dictionary<uint, string> _ownCommitted = new();       // this run's own record per recipe as last written, so a later save does not replay it over newer data
     private readonly Dictionary<uint, string> _orphanCommitted = new();    // the same for ingredient lists applied to recipes searched before capture started
     private bool _recipesDamaged;                        // recipes.jsonl held a line that is not valid JSON (dropped on the next write)
@@ -475,8 +476,8 @@ public sealed class CollectorEngine : IDisposable
     private void FoldInRecipePartialFiles()
     {
         _partialsIncluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        // Fallback files, oldest first, so a newer fallback wins over an older one.
-        var fromPartials = new Dictionary<uint, string>();
+        // Fallback files, oldest first.
+        var read = new List<(string File, Dictionary<uint, string> Lines)>();
         IEnumerable<string> files;
         try
         {
@@ -490,9 +491,9 @@ public sealed class CollectorEngine : IDisposable
         {
             try
             {
-                var fromPartial = ReadRecipeLines(file, out _);
-                foreach (var (id, line) in fromPartial) fromPartials[id] = MergeRecipeLines(fromPartials.GetValueOrDefault(id), line);
-                if (_partialsIncluded.Add(file)) _log?.Invoke($"{fromPartial.Count:N0} recipes from {Path.GetFileName(file)} will be merged into recipes.jsonl.");
+                var lines = ReadRecipeLines(file, out _);
+                read.Add((file, lines));
+                if (_partialsIncluded.Add(file) && _partialsAnnounced.Add(file)) _log?.Invoke($"{lines.Count:N0} recipes from {Path.GetFileName(file)} will be merged into recipes.jsonl.");
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -500,11 +501,24 @@ public sealed class CollectorEngine : IDisposable
             }
         }
 
-        // What recipes.jsonl already holds wins over a fallback file. A fallback is only left behind while recipes.jsonl could not be
-        // read, so a copy that survived a failed delete (after it was merged) must not roll back later saves -- it only fills in
-        // recipes, or ingredients, that recipes.jsonl does not have.
-        foreach (var (id, line) in fromPartials)
-            _recipesOnDisk[id] = _recipesOnDisk.TryGetValue(id, out var inMain) ? MergeRecipeLines(line, inMain) : line;
+        // Whichever was written last wins. A fallback file written after recipes.jsonl last changed holds captures recipes.jsonl has
+        // never seen (made while it could not be read), so its records replace the main file's, keeping ingredients the newer record
+        // lacks. One written before it is a leftover that was already merged and survived a failed delete (the save that merged it
+        // wrote recipes.jsonl afterwards), and must not roll back later saves: it only fills in what recipes.jsonl does not have.
+        DateTime mainWritten;
+        try { mainWritten = File.Exists(RecipesPath) ? File.GetLastWriteTimeUtc(RecipesPath) : DateTime.MinValue; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { mainWritten = DateTime.MaxValue; }      // cannot tell: the main file wins
+        foreach (var (file, lines) in read)
+        {
+            bool newerThanMain;
+            try { newerThanMain = File.GetLastWriteTimeUtc(file) > mainWritten; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { newerThanMain = false; }
+            foreach (var (id, line) in lines)
+            {
+                if (!_recipesOnDisk.TryGetValue(id, out var current)) _recipesOnDisk[id] = line;
+                else _recipesOnDisk[id] = newerThanMain ? MergeRecipeLines(current, line) : MergeRecipeLines(line, current);
+            }
+        }
     }
 
     /// <summary>Every recipe fallback file in the results folder (recipes.partial.jsonl and the uniquely named ones), oldest first.</summary>

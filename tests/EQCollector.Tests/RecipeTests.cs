@@ -374,6 +374,8 @@ public class RecipeTests
             var older = "[{\"item_id\":2,\"icon\":2,\"name\":\"Older Ingredient\",\"count\":1}]";
             File.WriteAllLines(Path.Combine(dir, "recipes.jsonl"), new[] { RecipeLine(5, "Recipe Five", newer) });
             File.WriteAllLines(Path.Combine(dir, "recipes.partial.jsonl"), new[] { RecipeLine(5, "Recipe Five", older), RecipeLine(6, "Only In Fallback") });
+            File.SetLastWriteTimeUtc(Path.Combine(dir, "recipes.partial.jsonl"), DateTime.UtcNow.AddHours(-1));      // merged earlier: older than recipes.jsonl
+            File.SetLastWriteTimeUtc(Path.Combine(dir, "recipes.jsonl"), DateTime.UtcNow.AddMinutes(-5));
 
             using var engine = new CollectorEngine(dir);
             engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(7, "Recipe Seven")));
@@ -660,6 +662,30 @@ public class RecipeTests
             engine.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Convert.FromHexString(RealWristArmorDetails)));
             Assert.Equal(0, engine.FlushRecipes());                 // nothing to write: no name, trivial or container for this recipe
             Assert.False(engine.RecipeWriteFailed);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void A_fallback_written_after_recipes_jsonl_last_changed_keeps_its_newer_records()
+    {
+        var dir = TempFolder();
+        try
+        {
+            var oldIngredients = "[{\"item_id\":2,\"icon\":2,\"name\":\"Old Ingredient\",\"count\":1}]";
+            var correctedIngredients = "[{\"item_id\":1,\"icon\":1,\"name\":\"Corrected Ingredient\",\"count\":1}]";
+            File.WriteAllLines(Path.Combine(dir, "recipes.jsonl"), new[] { RecipeLine(5, "Recipe Five", oldIngredients) });
+            File.WriteAllLines(Path.Combine(dir, "recipes.partial.jsonl"), new[] { RecipeLine(5, "Recipe Five", correctedIngredients) });   // captured while recipes.jsonl was unreadable
+            File.SetLastWriteTimeUtc(Path.Combine(dir, "recipes.jsonl"), DateTime.UtcNow.AddHours(-1));
+            File.SetLastWriteTimeUtc(Path.Combine(dir, "recipes.partial.jsonl"), DateTime.UtcNow.AddMinutes(-5));
+
+            using var engine = new CollectorEngine(dir);
+            engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(7, "Recipe Seven")));
+            Assert.Equal(2, engine.FlushRecipes());
+
+            var lines = File.ReadAllLines(Path.Combine(dir, "recipes.jsonl"));
+            Assert.Contains(lines, l => l.Contains("\"recipe_id\":5") && l.Contains("Corrected Ingredient") && !l.Contains("Old Ingredient"));
+            Assert.False(File.Exists(Path.Combine(dir, "recipes.partial.jsonl")));
         }
         finally { Directory.Delete(dir, true); }
     }
