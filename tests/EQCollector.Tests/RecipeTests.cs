@@ -259,12 +259,13 @@ public class RecipeTests
     public void Recipes_captured_while_recipes_jsonl_cannot_be_read_survive_a_second_failed_run_and_are_merged_back_later()
     {
         var dir = TempFolder();
+        FileStream? gate = null;
         var main = Path.Combine(dir, "recipes.jsonl");
         try
         {
             File.WriteAllLines(main, new[] { RecipeLine(1, "Old Recipe") });
-            FileStream? gate = new(main, FileMode.Open, FileAccess.Read, FileShare.None);      // a share violation: reading fails with an IOException
-            try { File.ReadAllText(main); gate.Dispose(); return; }                            // this platform does not enforce it: nothing to test
+            gate = new(main, FileMode.Open, FileAccess.Read, FileShare.None);      // a share violation: reading fails with an IOException
+            try { File.ReadAllText(main); gate!.Dispose(); return; }                            // this platform does not enforce it: nothing to test
             catch (IOException) { }
 
             using (var first = new CollectorEngine(dir))
@@ -282,7 +283,7 @@ public class RecipeTests
             Assert.Contains("First Run Recipe", text);
             Assert.Contains("Second Run Recipe", text);
 
-            gate.Dispose();                                                                     // recipes.jsonl can be read again
+            gate!.Dispose();                                                                     // recipes.jsonl can be read again
             using (var third = new CollectorEngine(dir))
             {
                 third.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(12, "Third Run Recipe")));
@@ -292,7 +293,7 @@ public class RecipeTests
             foreach (var name in new[] { "Old Recipe", "First Run Recipe", "Second Run Recipe", "Third Run Recipe" }) Assert.Contains(name, all);
             Assert.Empty(Directory.GetFiles(dir, "recipes.partial*.jsonl"));                    // folded in, so the fallback is removed
         }
-        finally { Directory.Delete(dir, true); }
+        finally { gate?.Dispose(); Directory.Delete(dir, true); }
     }
 
     [Fact]
@@ -419,6 +420,7 @@ public class RecipeTests
     public void A_failed_recipe_save_is_reported_as_a_failure_and_succeeds_when_it_can_be_retried()
     {
         var dir = TempFolder();
+        FileStream? gate = null;
         var main = Path.Combine(dir, "recipes.jsonl");
         try
         {
@@ -426,20 +428,20 @@ public class RecipeTests
             using var engine = new CollectorEngine(dir);
             engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(2, "New Recipe")));
 
-            var gate = new FileStream(main, FileMode.Open, FileAccess.Read, FileShare.None);        // recipes.jsonl cannot be read at save time
-            try { File.ReadAllText(main); gate.Dispose(); return; }                                 // not enforced on this platform: nothing to test
+            gate = new FileStream(main, FileMode.Open, FileAccess.Read, FileShare.None);        // recipes.jsonl cannot be read at save time
+            try { File.ReadAllText(main); gate!.Dispose(); return; }                                 // not enforced on this platform: nothing to test
             catch (IOException) { }
 
             Assert.Equal(0, engine.FlushRecipes());
             Assert.True(engine.RecipeWriteFailed);
-            gate.Dispose();
+            gate!.Dispose();
             Assert.DoesNotContain("New Recipe", File.ReadAllText(main));                           // left exactly as it was
 
             Assert.Equal(2, engine.FlushRecipes());                                                // retried: now it is saved
             Assert.False(engine.RecipeWriteFailed);
             Assert.Contains("New Recipe", File.ReadAllText(main));
         }
-        finally { Directory.Delete(dir, true); }
+        finally { gate?.Dispose(); Directory.Delete(dir, true); }
     }
 
     [Fact]
@@ -463,25 +465,55 @@ public class RecipeTests
     }
 
     [Fact]
+    public void Two_runs_that_both_fall_back_because_recipes_jsonl_is_unreadable_keep_each_others_recipes()
+    {
+        var dir = TempFolder();
+        FileStream? gate = null;
+        var main = Path.Combine(dir, "recipes.jsonl");
+        try
+        {
+            File.WriteAllLines(main, new[] { RecipeLine(1, "Old Recipe") });
+            gate = new FileStream(main, FileMode.Open, FileAccess.Read, FileShare.None);          // recipes.jsonl cannot be read by either run
+            try { File.ReadAllText(main); gate!.Dispose(); return; }                                    // not enforced on this platform: nothing to test
+            catch (IOException) { }
+
+            using var a = new CollectorEngine(dir);          // both start before either has saved, so both use the same fallback file
+            using var b = new CollectorEngine(dir);
+            a.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(10, "Saved By A")));
+            b.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(11, "Saved By B")));
+            Assert.Equal(1, a.FlushRecipes());
+            Assert.Equal(2, b.FlushRecipes());               // B re-reads the fallback file inside the save lock and keeps A's recipe
+
+            var text = File.ReadAllText(Path.Combine(dir, "recipes.partial.jsonl"));
+            Assert.Contains("Saved By A", text);
+            Assert.Contains("Saved By B", text);
+            gate!.Dispose();
+            Assert.Contains("Old Recipe", File.ReadAllText(main));                                    // the original was never touched
+        }
+        finally { gate?.Dispose(); Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public void A_save_waits_for_another_run_that_is_saving_and_reports_a_failure_if_it_never_finishes()
     {
         var dir = TempFolder();
+        FileStream? gate = null;
         try
         {
             using var engine = new CollectorEngine(dir);
             engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(10, "A Recipe")));
-            var gate = new FileStream(Path.Combine(dir, "recipes.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);   // another run, mid-save
-            try { using var probe = new FileStream(Path.Combine(dir, "recipes.lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None); gate.Dispose(); return; }
+            gate = new FileStream(Path.Combine(dir, "recipes.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);   // another run, mid-save
+            try { using var probe = new FileStream(Path.Combine(dir, "recipes.lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None); gate!.Dispose(); return; }
             catch (IOException) { }
 
             Assert.Equal(0, engine.FlushRecipes());
             Assert.True(engine.RecipeWriteFailed);
             Assert.False(File.Exists(Path.Combine(dir, "recipes.jsonl")));
-            gate.Dispose();
+            gate!.Dispose();
             Assert.Equal(1, engine.FlushRecipes());          // the other run finished: the recipe is saved
             Assert.False(engine.RecipeWriteFailed);
         }
-        finally { Directory.Delete(dir, true); }
+        finally { gate?.Dispose(); Directory.Delete(dir, true); }
     }
 
     [Fact]

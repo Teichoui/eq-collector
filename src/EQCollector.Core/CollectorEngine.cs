@@ -600,7 +600,7 @@ public sealed class CollectorEngine : IDisposable
                 Report("Cannot save recipes: another run is saving to this folder right now. They are saved again at the next save or when this run stops.");
                 return 0;
             }
-            if (!_recipesLoadFailed && !RefreshRecipesFromDisk())
+            if (!RefreshRecipesFromDisk())
             {
                 RecipeWriteFailed = true;
                 return 0;      // recipes.jsonl cannot be read right now: it is left exactly as it is
@@ -714,10 +714,32 @@ public sealed class CollectorEngine : IDisposable
         return null;
     }
 
+    /// <summary>While recipes.jsonl cannot be read, every run saves to a fallback file. Two runs that started together share one, so the
+    /// fallback files are re-read inside the save lock too and what another run saved there is kept. False when one cannot be read now.</summary>
+    private bool RefreshRecipesFromFallbackFiles()
+    {
+        try
+        {
+            foreach (var file in RecipePartialFiles())              // oldest first: a newer fallback wins, ingredients are kept
+            {
+                foreach (var (id, line) in ReadRecipeLines(file, out _))
+                    _recipesOnDisk[id] = MergeRecipeLines(_recipesOnDisk.GetValueOrDefault(id), line);
+            }
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Report("Cannot read the fallback recipe file to merge with it: " + ex.Message + ". It is left as it is and saved again next time.");
+            return false;
+        }
+    }
+
     /// <summary>Re-reads recipes.jsonl inside the save lock so that what another run saved since this one started is kept. False when
     /// the file cannot be read right now.</summary>
     private bool RefreshRecipesFromDisk()
     {
+        if (_recipesLoadFailed) return RefreshRecipesFromFallbackFiles();
+
         var path = RecipesPath;
         if (!File.Exists(path)) return true;
         try
