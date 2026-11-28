@@ -211,6 +211,108 @@ public class RecipeTests
         Assert.Equal(0, other.Count);
     }
 
+    private static string TempFolder()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "eqc-recipes-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    private static string RecipeLine(uint id, string name, string components = "[]") =>
+        "{\"recipe_id\":" + id + ",\"name\":\"" + name + "\",\"trivial\":100,\"component_count\":3,\"object_type\":0,\"container_item_id\":0,\"components\":" + components + "}";
+
+    [Fact]
+    public void Ingredients_of_a_recipe_searched_before_capture_started_are_merged_into_the_saved_recipe()
+    {
+        var dir = TempFolder();
+        try
+        {
+            File.WriteAllLines(Path.Combine(dir, "recipes.jsonl"), new[] { RecipeLine(74393, "Forlorn Wrist Armor (Sewing)"), RecipeLine(5, "Other Recipe") });
+            using var engine = new CollectorEngine(dir);
+            // only the details reply arrives (the search was made before this capture began)
+            engine.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Convert.FromHexString(RealWristArmorDetails)));
+            Assert.Equal(2, engine.FlushRecipes());
+
+            var lines = File.ReadAllLines(Path.Combine(dir, "recipes.jsonl"));
+            Assert.Equal(2, lines.Length);
+            Assert.Contains(lines, l => l.Contains("\"recipe_id\":74393") && l.Contains("Forlorn Wrist Armor (Sewing)") && l.Contains("Sewing Needle") && l.Contains("Fossilized Kismet Transmogrifant Patch"));
+            Assert.Contains(lines, l => l.Contains("Other Recipe"));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Ingredients_of_a_recipe_that_is_not_on_disk_are_not_invented_a_name()
+    {
+        var dir = TempFolder();
+        try
+        {
+            using var engine = new CollectorEngine(dir);
+            engine.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Convert.FromHexString(RealWristArmorDetails)));
+            Assert.Equal(0, engine.FlushRecipes());          // no name, trivial or container to write the recipe with: nothing is saved
+            Assert.False(File.Exists(Path.Combine(dir, "recipes.jsonl")));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Recipes_captured_while_recipes_jsonl_cannot_be_read_survive_a_second_failed_run_and_are_merged_back_later()
+    {
+        var dir = TempFolder();
+        var main = Path.Combine(dir, "recipes.jsonl");
+        try
+        {
+            File.WriteAllLines(main, new[] { RecipeLine(1, "Old Recipe") });
+            FileStream? gate = new(main, FileMode.Open, FileAccess.Read, FileShare.None);      // a share violation: reading fails with an IOException
+            try { File.ReadAllText(main); gate.Dispose(); return; }                            // this platform does not enforce it: nothing to test
+            catch (IOException) { }
+
+            using (var first = new CollectorEngine(dir))
+            {
+                first.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(10, "First Run Recipe")));
+                Assert.Equal(1, first.FlushRecipes());
+            }
+            using (var second = new CollectorEngine(dir))
+            {
+                second.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(11, "Second Run Recipe")));
+                Assert.Equal(2, second.FlushRecipes());                                         // the first run's recipe is kept, not replaced
+            }
+            var partial = Directory.GetFiles(dir, "recipes.partial*.jsonl").Single();
+            var text = File.ReadAllText(partial);
+            Assert.Contains("First Run Recipe", text);
+            Assert.Contains("Second Run Recipe", text);
+
+            gate.Dispose();                                                                     // recipes.jsonl can be read again
+            using (var third = new CollectorEngine(dir))
+            {
+                third.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(12, "Third Run Recipe")));
+                Assert.Equal(4, third.FlushRecipes());
+            }
+            var all = File.ReadAllText(main);
+            foreach (var name in new[] { "Old Recipe", "First Run Recipe", "Second Run Recipe", "Third Run Recipe" }) Assert.Contains(name, all);
+            Assert.Empty(Directory.GetFiles(dir, "recipes.partial*.jsonl"));                    // folded in, so the fallback is removed
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void A_fallback_file_left_by_an_earlier_run_is_merged_even_when_recipes_jsonl_does_not_exist()
+    {
+        var dir = TempFolder();
+        try
+        {
+            File.WriteAllLines(Path.Combine(dir, "recipes.partial.jsonl"), new[] { RecipeLine(20, "Left In Fallback") });
+            using var engine = new CollectorEngine(dir);
+            engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(21, "New Recipe")));
+            Assert.Equal(2, engine.FlushRecipes());
+            var text = File.ReadAllText(Path.Combine(dir, "recipes.jsonl"));
+            Assert.Contains("Left In Fallback", text);
+            Assert.Contains("New Recipe", text);
+            Assert.False(File.Exists(Path.Combine(dir, "recipes.partial.jsonl")));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
     [Fact]
     public void The_finder_learns_the_reply_type_after_three_different_recipes_and_keeps_the_early_ones()
     {
