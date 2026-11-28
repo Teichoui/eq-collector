@@ -878,6 +878,45 @@ public class RecipeTests
     }
 
     [Fact]
+    public void A_damaged_fallback_file_is_copied_aside_before_it_is_deleted()
+    {
+        var dir = TempFolder();
+        try
+        {
+            File.WriteAllLines(Path.Combine(dir, "recipes.partial.jsonl"), new[] { RecipeLine(20, "Good In Fallback"), "{ this fallback line is damaged" });
+            using var engine = new CollectorEngine(dir);
+            engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(21, "New Recipe")));
+            Assert.Equal(2, engine.FlushRecipes());
+
+            Assert.Contains("Good In Fallback", File.ReadAllText(Path.Combine(dir, "recipes.jsonl")));
+            Assert.False(File.Exists(Path.Combine(dir, "recipes.partial.jsonl")));
+            var copy = Directory.GetFiles(dir, "recipes.partial.jsonl.damaged-*").Single();
+            Assert.Contains("this fallback line is damaged", File.ReadAllText(copy));                  // the damaged line is not lost
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void A_damaged_fallback_file_that_cannot_be_copied_aside_is_kept()
+    {
+        var dir = TempFolder();
+        var partial = Path.Combine(dir, "recipes.partial.jsonl");
+        try
+        {
+            File.WriteAllLines(partial, new[] { RecipeLine(20, "Good In Fallback"), "{ this fallback line is damaged" });
+            var original = File.ReadAllText(partial);
+            for (int i = -2; i <= 5; i++) File.WriteAllText(partial + ".damaged-" + DateTime.Now.AddSeconds(i).ToString("yyyyMMdd-HHmmss"), "taken");   // no copy can be made
+            using var engine = new CollectorEngine(dir);          // the engine reads (and would copy) the fallback as it starts
+            engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(21, "New Recipe")));
+            Assert.Equal(2, engine.FlushRecipes());
+
+            Assert.Contains("Good In Fallback", File.ReadAllText(Path.Combine(dir, "recipes.jsonl")));  // its good lines are still merged
+            Assert.Equal(original, File.ReadAllText(partial));                                           // but the damaged file is not deleted
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public void A_save_waits_for_another_run_that_is_saving_and_reports_a_failure_if_it_never_finishes()
     {
         var dir = TempFolder();

@@ -28,6 +28,7 @@ public sealed class CollectorEngine : IDisposable
     private string _recipesFallbackName = "recipes.partial.jsonl";     // where this run's recipes go while recipes.jsonl cannot be read
     private HashSet<string> _partialsIncluded = new(StringComparer.OrdinalIgnoreCase);   // fallback files read inside the current save lock; deleted only once recipes.jsonl holds them
     private readonly HashSet<string> _partialsAnnounced = new(StringComparer.OrdinalIgnoreCase);   // fallback files already mentioned in the log
+    private readonly HashSet<string> _partialsBackedUp = new(StringComparer.OrdinalIgnoreCase);    // damaged fallback files already copied aside
     private bool _recipesDamaged;                        // recipes.jsonl held a line that is not valid JSON (dropped on the next write)
     private bool _recipesBackupMade;
     private long _recipesNextAutoSave;
@@ -489,8 +490,25 @@ public sealed class CollectorEngine : IDisposable
         {
             try
             {
-                var lines = ReadRecipeLines(file, out _);
+                var lines = ReadRecipeLines(file, out int damaged);
                 foreach (var (id, line) in lines) _recipesOnDisk[id] = MergeRecipeLines(_recipesOnDisk.GetValueOrDefault(id), line);
+
+                // A fallback with damaged lines is deleted once its good lines are in recipes.jsonl, so it is copied aside first, as
+                // recipes.jsonl is. If that copy cannot be made the file is kept (its good lines are merged again next time).
+                if (damaged > 0 && !_partialsBackedUp.Contains(file))
+                {
+                    try
+                    {
+                        File.Copy(file, file + $".damaged-{DateTime.Now:yyyyMMdd-HHmmss}", overwrite: false);
+                        _partialsBackedUp.Add(file);
+                        Report($"{damaged:N0} damaged line(s) in {Path.GetFileName(file)} are left out; the original is copied to a .damaged file before it is removed.");
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        Report($"{Path.GetFileName(file)} has {damaged:N0} damaged line(s) and could not be copied aside ({ex.Message}); it is kept as it is.");
+                        continue;
+                    }
+                }
                 if (_partialsIncluded.Add(file) && _partialsAnnounced.Add(file)) _log?.Invoke($"{lines.Count:N0} recipes from {Path.GetFileName(file)} will be merged into recipes.jsonl.");
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
