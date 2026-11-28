@@ -172,6 +172,9 @@ public sealed class RecipeFinder
 
     public ushort? ReplyOpcode => _replyOpcode;
     public ushort? DetailsOpcode => _detailsOpcode;
+
+    /// <summary>How many details packets have been accepted. It moves when a recipe's ingredients are replaced, which no count of recipes shows.</summary>
+    public int DetailsAccepted { get; private set; }
     public int Count => _recipes.Count;
 
     /// <summary>Recipes found, with their ingredients when those were seen too.</summary>
@@ -309,6 +312,7 @@ public sealed class RecipeFinder
 
     private RecipeRecord? AddDetails(uint id, List<RecipeComponent> parts)
     {
+        DetailsAccepted++;
         if (_recipes.TryGetValue(id, out var record))
         {
             record.Components = parts;

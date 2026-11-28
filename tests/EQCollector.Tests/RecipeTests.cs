@@ -746,6 +746,53 @@ public class RecipeTests
     }
 
     [Fact]
+    public void A_search_data_only_update_keeps_the_ingredients_another_run_corrected()
+    {
+        var dir = TempFolder();
+        try
+        {
+            using var a = new CollectorEngine(dir);
+            using var b = new CollectorEngine(dir);
+            a.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(74393, "Forlorn Wrist Armor (Sewing)", 510, 3, 16, 51977)));
+            a.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Convert.FromHexString(RealWristArmorDetails)));
+            Assert.Equal(1, a.FlushRecipes());
+            b.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(74393, "Forlorn Wrist Armor (Sewing)", 510, 3, 16, 51977)));
+            b.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Details(74393, (1, 1, "Corrected Ingredient"))));            // another run saves corrected ingredients
+            Assert.Equal(1, b.FlushRecipes());
+
+            a.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(74393, "Forlorn Wrist Armor (Sewing)", 510, 3, 16, 99999)));   // A: only the container changed
+            Assert.Equal(1, a.FlushRecipes());
+
+            var line = File.ReadAllLines(Path.Combine(dir, "recipes.jsonl")).Single();
+            Assert.Contains("\"container_item_id\":99999", line);          // the new search data is saved
+            Assert.Contains("Corrected Ingredient", line);                 // and the other run's ingredients stand
+            Assert.DoesNotContain("Sewing Needle", line);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Replacing_the_ingredients_of_a_details_only_recipe_marks_the_save_pending()
+    {
+        var dir = TempFolder();
+        try
+        {
+            File.WriteAllLines(Path.Combine(dir, "recipes.jsonl"), new[] { RecipeLine(74393, "Forlorn Wrist Armor (Sewing)") });
+            using var engine = new CollectorEngine(dir);
+            engine.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Convert.FromHexString(RealWristArmorDetails)));
+            Assert.True(engine.RecipesDirty);
+            Assert.Equal(1, engine.FlushRecipes());
+            Assert.False(engine.RecipesDirty);
+
+            engine.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Details(74393, (1, 1, "Replaced Ingredient"))));   // same recipe, new list: the count of recipes does not change
+            Assert.True(engine.RecipesDirty);                                                                    // so autosave would never have saved it before
+            Assert.Equal(1, engine.FlushRecipes());
+            Assert.Contains("Replaced Ingredient", File.ReadAllText(Path.Combine(dir, "recipes.jsonl")));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public void A_save_waits_for_another_run_that_is_saving_and_reports_a_failure_if_it_never_finishes()
     {
         var dir = TempFolder();

@@ -263,8 +263,9 @@ public sealed class CollectorEngine : IDisposable
         }
         bool hadRecipeType = _recipes.ReplyOpcode != null;
         int orphansBefore = _recipes.OrphanDetails.Count;
+        int detailsBefore = _recipes.DetailsAccepted;
         var recipe = _recipes.OnPacket(p);
-        if (_recipes.OrphanDetails.Count != orphansBefore) _recipesDirty = true;      // ingredients of a recipe searched before capture started
+        if (_recipes.OrphanDetails.Count != orphansBefore || _recipes.DetailsAccepted != detailsBefore) _recipesDirty = true;      // ingredients of a recipe searched before capture started, new or replaced
         if (!hadRecipeType && _recipes.ReplyOpcode != null) _log?.Invoke($"Recipe packets found (application opcode 0x{_recipes.ReplyOpcode:x})");
         if (recipe != null)
         {
@@ -670,7 +671,7 @@ public sealed class CollectorEngine : IDisposable
             // Only what this run has not written yet is applied on top of the current file. A record this run already saved is not
             // replayed: another run may have saved newer data for the same recipe since, and that must win.
             var orphanUpdates = OrphanDetailUpdates();
-            var pendingOwn = new Dictionary<uint, (string Meta, string Components, bool ComponentsOnly)>();
+            var pendingOwn = new Dictionary<uint, (string Meta, string Components, bool ComponentsOnly, bool MetaOnly)>();
             foreach (var r in _recipes.Records)
             {
                 var (meta, comps) = OwnSignature(r);
@@ -679,10 +680,11 @@ public sealed class CollectorEngine : IDisposable
                     if (written.Meta == meta && written.Components == comps) continue;
                     // Only the ingredients changed since this run saved the recipe: apply just those to the row as it is now, so search
                     // data another run saved in between (a correction) is not rewritten with this run's older copy.
-                    pendingOwn[r.RecipeId] = (meta, comps, written.Meta == meta);
+                    // ...and the other way round: when only the search data changed, the ingredients now on file are kept.
+                    pendingOwn[r.RecipeId] = (meta, comps, written.Meta == meta, written.Components == comps);
                     continue;
                 }
-                pendingOwn[r.RecipeId] = (meta, comps, false);
+                pendingOwn[r.RecipeId] = (meta, comps, false, false);
             }
             bool foldedFallbacks = !_recipesLoadFailed && _partialsIncluded.Count > 0;      // recipes.jsonl is to take over what they hold
             if (pendingOwn.Count == 0 && orphanUpdates.Count == 0 && !foldedFallbacks)
@@ -721,7 +723,7 @@ public sealed class CollectorEngine : IDisposable
                     }
                 }
                 var dict = RecipeToDictionary(r);
-                if (r.Components.Count == 0 && merged.TryGetValue(r.RecipeId, out var oldLine))
+                if ((r.Components.Count == 0 || pending.MetaOnly) && merged.TryGetValue(r.RecipeId, out var oldLine))
                 {
                     try
                     {
@@ -796,6 +798,9 @@ public sealed class CollectorEngine : IDisposable
 
     /// <summary>True when the last attempt to save recipes failed (as opposed to there being nothing to save). A command-line run uses it for its exit code.</summary>
     public bool RecipeWriteFailed { get; private set; }
+
+    /// <summary>True while recipes found are waiting to be saved (for tests and the autosave).</summary>
+    internal bool RecipesDirty => _recipesDirty;
 
     private readonly object _recipesGate = new();
 
