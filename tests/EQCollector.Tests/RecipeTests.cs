@@ -547,6 +547,84 @@ public class RecipeTests
     }
 
     [Fact]
+    public void A_later_save_does_not_replay_a_record_this_run_already_saved_over_newer_data_from_another_run()
+    {
+        var dir = TempFolder();
+        try
+        {
+            using var a = new CollectorEngine(dir);
+            using var b = new CollectorEngine(dir);
+            a.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(5, "Recipe Five", trivial: 100)));
+            Assert.Equal(1, a.FlushRecipes());
+            b.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(5, "Recipe Five", trivial: 200)));       // another run saves a correction for recipe 5
+            Assert.Equal(1, b.FlushRecipes());
+            Assert.Contains("\"trivial\":200", File.ReadAllText(Path.Combine(dir, "recipes.jsonl")));
+
+            a.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(6, "Recipe Six")));                      // an unrelated recipe: A must not put its old copy of 5 back
+            Assert.Equal(2, a.FlushRecipes());
+            var lines = File.ReadAllLines(Path.Combine(dir, "recipes.jsonl"));
+            Assert.Contains(lines, l => l.Contains("\"recipe_id\":5") && l.Contains("\"trivial\":200"));
+            Assert.Contains(lines, l => l.Contains("\"recipe_id\":6"));
+
+            // a retry after a failed write still carries the pending record (nothing was marked as saved)
+            var c = new CollectorEngine(dir);
+            c.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(7, "Recipe Seven")));
+            Assert.Equal(3, c.FlushRecipes());
+            Assert.Equal(3, c.FlushRecipes());               // nothing new: the file is left as it is and still holds everything
+            c.Dispose();
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void A_fallback_file_is_read_under_the_save_lock_so_what_another_run_added_to_it_is_not_deleted_unseen()
+    {
+        var dir = TempFolder();
+        var partial = Path.Combine(dir, "recipes.partial.jsonl");
+        try
+        {
+            File.WriteAllLines(Path.Combine(dir, "recipes.jsonl"), new[] { RecipeLine(1, "Old Recipe") });
+            File.WriteAllLines(partial, new[] { RecipeLine(10, "In Fallback At Startup") });
+            using var engine = new CollectorEngine(dir);                       // loads the fallback as it is now: recipe 10 only
+            File.WriteAllLines(partial, new[] { RecipeLine(10, "In Fallback At Startup"), RecipeLine(11, "Added Later By Another Run") });
+            engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(12, "This Run")));
+            Assert.Equal(4, engine.FlushRecipes());
+
+            var text = File.ReadAllText(Path.Combine(dir, "recipes.jsonl"));
+            foreach (var name in new[] { "Old Recipe", "In Fallback At Startup", "Added Later By Another Run", "This Run" }) Assert.Contains(name, text);
+            Assert.False(File.Exists(partial));                               // deleted only after everything in it was saved
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void A_run_that_could_not_read_recipes_jsonl_at_startup_saves_to_it_once_it_can_be_read_again()
+    {
+        var dir = TempFolder();
+        var main = Path.Combine(dir, "recipes.jsonl");
+        FileStream? gate = null;
+        try
+        {
+            File.WriteAllLines(main, new[] { RecipeLine(74393, "Forlorn Wrist Armor (Sewing)") });         // the recipe's search metadata exists only here
+            gate = new FileStream(main, FileMode.Open, FileAccess.Read, FileShare.None);
+            try { File.ReadAllText(main); gate.Dispose(); return; }                                          // not enforced on this platform: nothing to test
+            catch (IOException) { }
+
+            using var engine = new CollectorEngine(dir);                                                     // startup: recipes.jsonl is locked
+            engine.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Convert.FromHexString(RealWristArmorDetails))); // only the details arrive
+            gate.Dispose();                                                                                  // recipes.jsonl is readable again
+
+            Assert.Equal(1, engine.FlushRecipes());
+            Assert.False(engine.RecipeWriteFailed);
+            var text = File.ReadAllText(main);
+            Assert.Contains("Forlorn Wrist Armor (Sewing)", text);
+            Assert.Contains("Sewing Needle", text);                                                          // the ingredients were not dropped
+            Assert.Empty(Directory.GetFiles(dir, "recipes.partial*.jsonl"));
+        }
+        finally { gate?.Dispose(); Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public void A_save_waits_for_another_run_that_is_saving_and_reports_a_failure_if_it_never_finishes()
     {
         var dir = TempFolder();
