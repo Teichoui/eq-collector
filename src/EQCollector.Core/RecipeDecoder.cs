@@ -46,7 +46,9 @@ public static class RecipeDecoder
     /// <summary>One recipe from a search or favourites reply. Throws <see cref="ParseException"/> when the bytes are not one.</summary>
     public static RecipeRecord DecodeReply(byte[] data)
     {
-        if (data.Length < ReplySize || data.Length > 300) throw new ParseException("reply size");
+        // Exactly the documented 84 bytes (confirmed on live captures): a longer packet that merely starts like a reply is not one,
+        // and one such packet is enough to make the finder trust its opcode.
+        if (data.Length != ReplySize) throw new ParseException("reply size");
         var cur = new ByteCursor(data);
         uint objectType = cur.U32();
         uint someId = cur.U32();
@@ -183,7 +185,7 @@ public sealed class RecipeFinder
     {
         if (p.ClientToServer) return null;
 
-        if (_replyOpcode == null && p.Data.Length is >= RecipeDecoder.ReplySize and <= 300)
+        if (_replyOpcode == null && p.Data.Length == RecipeDecoder.ReplySize)
         {
             try
             {
@@ -193,20 +195,24 @@ public sealed class RecipeFinder
                 {
                     _replyOpcode = p.Opcode;
                     if (_replyCandidates.TryGetValue(p.Opcode, out var early)) foreach (var c in early) AddReply(c.Record);
-                    _replyCandidates.Clear();
+                    ClearReplyCandidates();
                     return AddReply(record);
                 }
                 if (_candidateCount < MaxCandidates)
                 {
                     if (!_replyCandidates.TryGetValue(p.Opcode, out var list)) _replyCandidates[p.Opcode] = list = new();
-                    list.Add((record, p.Timestamp));
-                    _candidateCount++;
+                    // One candidate per recipe: a repeat adds nothing towards the distinct-recipe threshold, and must not use up the budget.
+                    if (!list.Any(c => c.Record.RecipeId == record.RecipeId))
+                    {
+                        list.Add((record, p.Timestamp));
+                        _candidateCount++;
+                    }
                     if (list.Select(c => c.Record.RecipeId).Distinct().Count() >= NeedReplies)
                     {
                         _replyOpcode = p.Opcode;
                         RecipeRecord? last = null;
                         foreach (var c in list) last = AddReply(c.Record);
-                        _replyCandidates.Clear();
+                        ClearReplyCandidates();
                         return last;
                     }
                 }
@@ -239,21 +245,24 @@ public sealed class RecipeFinder
                     _detailsOpcode = p.Opcode;
                     RecipeRecord? attached = null;
                     if (_detailCandidates.TryGetValue(p.Opcode, out var early)) foreach (var c in early) AddDetails(c.Id, c.Parts);
-                    _detailCandidates.Clear();
+                    ClearDetailCandidates();
                     attached = AddDetails(id, parts);
                     return attached;
                 }
                 if (_candidateCount < MaxCandidates)
                 {
                     if (!_detailCandidates.TryGetValue(p.Opcode, out var list)) _detailCandidates[p.Opcode] = list = new();
-                    list.Add((id, parts, p.Timestamp));
-                    _candidateCount++;
+                    if (!list.Any(c => c.Id == id))          // one candidate per recipe, as for replies
+                    {
+                        list.Add((id, parts, p.Timestamp));
+                        _candidateCount++;
+                    }
                     if (list.Select(c => c.Id).Distinct().Count() >= NeedDetails)
                     {
                         _detailsOpcode = p.Opcode;
                         RecipeRecord? last = null;
                         foreach (var c in list) last = AddDetails(c.Id, c.Parts) ?? last;
-                        _detailCandidates.Clear();
+                        ClearDetailCandidates();
                         return last;
                     }
                 }
@@ -274,6 +283,19 @@ public sealed class RecipeFinder
             }
         }
         return null;
+    }
+
+    // Candidate lists are cleared once their type is accepted; the shared budget gets back what they held.
+    private void ClearReplyCandidates()
+    {
+        _candidateCount -= _replyCandidates.Values.Sum(l => l.Count);
+        _replyCandidates.Clear();
+    }
+
+    private void ClearDetailCandidates()
+    {
+        _candidateCount -= _detailCandidates.Values.Sum(l => l.Count);
+        _detailCandidates.Clear();
     }
 
     private RecipeRecord? AddReply(RecipeRecord record)

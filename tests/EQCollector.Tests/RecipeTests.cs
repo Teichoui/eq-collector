@@ -314,6 +314,177 @@ public class RecipeTests
     }
 
     [Fact]
+    public void Lines_with_a_recipe_id_that_is_not_a_number_count_as_damaged_and_do_not_stop_the_run()
+    {
+        var dir = TempFolder();
+        try
+        {
+            File.WriteAllLines(Path.Combine(dir, "recipes.jsonl"), new[]
+            {
+                RecipeLine(1, "Good Recipe"),
+                "{\"recipe_id\":\"7\",\"name\":\"String Id\"}",
+                "{\"recipe_id\":null,\"name\":\"Null Id\"}",
+                "{\"recipe_id\":1.5,\"name\":\"Fraction Id\"}",
+                "{\"recipe_id\":-3,\"name\":\"Negative Id\"}",
+                "[1,2,3]",
+            });
+            using var engine = new CollectorEngine(dir);       // used to throw InvalidOperationException from the constructor
+            engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(2, "New Recipe")));
+            Assert.Equal(2, engine.FlushRecipes());
+            var text = File.ReadAllText(Path.Combine(dir, "recipes.jsonl"));
+            Assert.Contains("Good Recipe", text);
+            Assert.Contains("New Recipe", text);
+            Assert.DoesNotContain("String Id", text);
+            Assert.Single(Directory.GetFiles(dir, "recipes.jsonl.damaged-*"));      // the original, damaged lines and all, is kept aside
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void A_damaged_recipes_file_is_not_replaced_when_its_backup_cannot_be_made()
+    {
+        var dir = TempFolder();
+        var main = Path.Combine(dir, "recipes.jsonl");
+        try
+        {
+            File.WriteAllLines(main, new[] { RecipeLine(1, "Good Recipe"), "{ this line is damaged" });
+            var original = File.ReadAllText(main);
+            using var engine = new CollectorEngine(dir);
+            // make the backup name taken for every second the save could fall in: File.Copy(overwrite: false) then fails
+            for (int i = -2; i <= 5; i++) File.WriteAllText(main + ".damaged-" + DateTime.Now.AddSeconds(i).ToString("yyyyMMdd-HHmmss"), "taken");
+            engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(2, "New Recipe")));
+            Assert.Equal(2, engine.FlushRecipes());
+
+            Assert.Equal(original, File.ReadAllText(main));                       // the damaged original is untouched
+            var fallback = File.ReadAllText(Path.Combine(dir, "recipes.partial.jsonl"));
+            Assert.Contains("Good Recipe", fallback);
+            Assert.Contains("New Recipe", fallback);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void A_fallback_file_that_survives_a_failed_delete_cannot_roll_back_what_recipes_jsonl_already_holds()
+    {
+        var dir = TempFolder();
+        try
+        {
+            var newer = "[{\"item_id\":1,\"icon\":1,\"name\":\"Newer Ingredient\",\"count\":1}]";
+            var older = "[{\"item_id\":2,\"icon\":2,\"name\":\"Older Ingredient\",\"count\":1}]";
+            File.WriteAllLines(Path.Combine(dir, "recipes.jsonl"), new[] { RecipeLine(5, "Recipe Five", newer) });
+            File.WriteAllLines(Path.Combine(dir, "recipes.partial.jsonl"), new[] { RecipeLine(5, "Recipe Five", older), RecipeLine(6, "Only In Fallback") });
+
+            using var engine = new CollectorEngine(dir);
+            engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(7, "Recipe Seven")));
+            Assert.Equal(3, engine.FlushRecipes());
+
+            var lines = File.ReadAllLines(Path.Combine(dir, "recipes.jsonl"));
+            Assert.Contains(lines, l => l.Contains("\"recipe_id\":5") && l.Contains("Newer Ingredient") && !l.Contains("Older Ingredient"));
+            Assert.Contains(lines, l => l.Contains("Only In Fallback"));            // an unmerged fallback still contributes recipes it alone has
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Repeats_of_one_recipe_on_an_unknown_packet_type_do_not_use_up_the_budget_for_learning_types()
+    {
+        var finder = new RecipeFinder();
+        for (int i = 0; i < 6000; i++) finder.OnPacket(Pkt(0x7001, Reply(1, "Fine Steel Short Sword")));
+        Assert.Null(finder.ReplyOpcode);
+        for (uint id = 10; id < 13; id++) finder.OnPacket(Pkt(0x7002, Reply(id, "Recipe " + id)));
+        Assert.Equal((ushort)0x7002, finder.ReplyOpcode);                          // before the fix the 5,000-candidate budget was already gone
+
+        var details = new RecipeFinder();
+        var packet = Convert.FromHexString(Real18331);
+        for (int i = 0; i < 6000; i++) details.OnPacket(Pkt(0x7003, packet));
+        details.OnPacket(Pkt(0x7004, Convert.FromHexString(Real18331)));
+        details.OnPacket(Pkt(0x7004, Convert.FromHexString(Real18353)));
+        Assert.Equal((ushort)0x7004, details.DetailsOpcode);
+    }
+
+    [Fact]
+    public void A_search_reply_must_be_exactly_84_bytes_even_on_the_known_packet_type()
+    {
+        var longer = Reply(74393, "Forlorn Wrist Armor (Sewing)", 510, 3, 16, 51977).Concat(new byte[40]).ToArray();
+        Assert.Throws<ParseException>(() => RecipeDecoder.DecodeReply(longer));
+
+        var finder = new RecipeFinder();
+        Assert.Null(finder.OnPacket(Pkt(RecipeFinder.KnownReplyOpcode, longer)));
+        Assert.Null(finder.ReplyOpcode);
+        Assert.Equal(0, finder.Count);
+        Assert.NotNull(finder.OnPacket(Pkt(RecipeFinder.KnownReplyOpcode, Reply(74393, "Forlorn Wrist Armor (Sewing)", 510, 3, 16, 51977))));
+    }
+
+    [Fact]
+    public void A_failed_recipe_save_is_reported_as_a_failure_and_succeeds_when_it_can_be_retried()
+    {
+        var dir = TempFolder();
+        var main = Path.Combine(dir, "recipes.jsonl");
+        try
+        {
+            File.WriteAllLines(main, new[] { RecipeLine(1, "Good Recipe") });
+            using var engine = new CollectorEngine(dir);
+            engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(2, "New Recipe")));
+
+            var gate = new FileStream(main, FileMode.Open, FileAccess.Read, FileShare.None);        // recipes.jsonl cannot be read at save time
+            try { File.ReadAllText(main); gate.Dispose(); return; }                                 // not enforced on this platform: nothing to test
+            catch (IOException) { }
+
+            Assert.Equal(0, engine.FlushRecipes());
+            Assert.True(engine.RecipeWriteFailed);
+            gate.Dispose();
+            Assert.DoesNotContain("New Recipe", File.ReadAllText(main));                           // left exactly as it was
+
+            Assert.Equal(2, engine.FlushRecipes());                                                // retried: now it is saved
+            Assert.False(engine.RecipeWriteFailed);
+            Assert.Contains("New Recipe", File.ReadAllText(main));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Two_runs_sharing_a_results_folder_do_not_overwrite_each_others_recipes()
+    {
+        var dir = TempFolder();
+        try
+        {
+            File.WriteAllLines(Path.Combine(dir, "recipes.jsonl"), new[] { RecipeLine(1, "Shared Start") });
+            using var a = new CollectorEngine(dir);          // both start from the same snapshot of the file
+            using var b = new CollectorEngine(dir);
+            a.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(10, "Saved By A")));
+            b.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(11, "Saved By B")));
+            Assert.Equal(2, a.FlushRecipes());
+            Assert.Equal(3, b.FlushRecipes());               // B re-reads the file inside the save lock and keeps A's recipe
+
+            var text = File.ReadAllText(Path.Combine(dir, "recipes.jsonl"));
+            foreach (var name in new[] { "Shared Start", "Saved By A", "Saved By B" }) Assert.Contains(name, text);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void A_save_waits_for_another_run_that_is_saving_and_reports_a_failure_if_it_never_finishes()
+    {
+        var dir = TempFolder();
+        try
+        {
+            using var engine = new CollectorEngine(dir);
+            engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(10, "A Recipe")));
+            var gate = new FileStream(Path.Combine(dir, "recipes.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);   // another run, mid-save
+            try { using var probe = new FileStream(Path.Combine(dir, "recipes.lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None); gate.Dispose(); return; }
+            catch (IOException) { }
+
+            Assert.Equal(0, engine.FlushRecipes());
+            Assert.True(engine.RecipeWriteFailed);
+            Assert.False(File.Exists(Path.Combine(dir, "recipes.jsonl")));
+            gate.Dispose();
+            Assert.Equal(1, engine.FlushRecipes());          // the other run finished: the recipe is saved
+            Assert.False(engine.RecipeWriteFailed);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public void The_finder_learns_the_reply_type_after_three_different_recipes_and_keeps_the_early_ones()
     {
         var finder = new RecipeFinder();

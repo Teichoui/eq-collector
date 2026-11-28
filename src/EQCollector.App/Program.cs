@@ -86,7 +86,9 @@ internal static class Program
             var engine = CollectorEngine.ProcessFile(file, outDir, strings, Console.WriteLine, n => Console.Write($"\r{n:N0} packets"));
             Console.WriteLine();
             Console.WriteLine($"{engine.Packets:N0} packets, {engine.ItemCount:N0} items, {engine.AaCount:N0} AA ranks, {engine.RecipeCount:N0} recipes -> {outDir}");
-            return args.Contains("--upload") ? UploadFolder(args, outDir) : 0;
+            if (engine.RecipeWriteFailed) Console.Error.WriteLine("EQCollector: the recipes found could not be saved to " + Path.Combine(outDir, "recipes.jsonl") + " (see the message above).");
+            int result = args.Contains("--upload") ? UploadFolder(args, outDir) : 0;
+            return result == 0 && engine.RecipeWriteFailed ? 1 : result;      // a failed recipe write is not a success
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
         {

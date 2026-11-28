@@ -42,6 +42,7 @@ In the chosen results folder (default `Documents\EQCollector`):
 | `upload-state.json`, `site-manifest.json` | what has been sent to the website and the copy of its list (only when uploading) |
 | `aa.partial*.jsonl`, `aa.jsonl.damaged-*` | safety copies if `aa.jsonl` could not be read or held a damaged line; merged back automatically |
 | `recipes.partial*.jsonl`, `recipes.jsonl.damaged-*` | the same safety copies for `recipes.jsonl`; merged back automatically once it can be written |
+| `recipes.lock` | empty file used to take turns when two runs save into the same folder; safe to delete when no collector is running |
 
 Settings are kept in `%AppData%\EQCollector\settings.json`; the upload token is stored encrypted for your Windows user (DPAPI).
 
