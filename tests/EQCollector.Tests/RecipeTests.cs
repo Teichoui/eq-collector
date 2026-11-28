@@ -494,6 +494,59 @@ public class RecipeTests
     }
 
     [Fact]
+    public void A_run_still_saves_when_an_earlier_fallback_file_cannot_be_read()
+    {
+        var dir = TempFolder();
+        var main = Path.Combine(dir, "recipes.jsonl");
+        var oldFallback = Path.Combine(dir, "recipes.partial.jsonl");
+        FileStream? gate = null, gate2 = null;
+        try
+        {
+            File.WriteAllLines(main, new[] { RecipeLine(1, "Old Recipe") });
+            File.WriteAllLines(oldFallback, new[] { RecipeLine(2, "In The Old Fallback") });
+            gate = new FileStream(main, FileMode.Open, FileAccess.Read, FileShare.None);
+            gate2 = new FileStream(oldFallback, FileMode.Open, FileAccess.Read, FileShare.None);
+            try { File.ReadAllText(main); gate.Dispose(); gate2.Dispose(); return; }                 // not enforced on this platform: nothing to test
+            catch (IOException) { }
+
+            using var engine = new CollectorEngine(dir);          // neither file can be read: this run picks a fallback file of its own
+            engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(10, "This Run")));
+            Assert.Equal(1, engine.FlushRecipes());               // used to fail: re-reading the unreadable old fallback aborted the save
+            Assert.False(engine.RecipeWriteFailed);
+
+            var own = Directory.GetFiles(dir, "recipes.partial-*.jsonl").Single();
+            Assert.Contains("This Run", File.ReadAllText(own));
+            gate2.Dispose();
+            Assert.Contains("In The Old Fallback", File.ReadAllText(oldFallback));                    // the unreadable file was left exactly as it was
+        }
+        finally { gate?.Dispose(); gate2?.Dispose(); Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Two_runs_whose_damaged_file_backup_fails_share_the_fallback_without_overwriting_each_other()
+    {
+        var dir = TempFolder();
+        var main = Path.Combine(dir, "recipes.jsonl");
+        try
+        {
+            File.WriteAllLines(main, new[] { RecipeLine(1, "Good Recipe"), "{ this line is damaged" });
+            var original = File.ReadAllText(main);
+            using var a = new CollectorEngine(dir);              // both read the damaged file before either has saved
+            using var b = new CollectorEngine(dir);
+            for (int i = -2; i <= 5; i++) File.WriteAllText(main + ".damaged-" + DateTime.Now.AddSeconds(i).ToString("yyyyMMdd-HHmmss"), "taken");   // no backup can be made
+            a.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(10, "Saved By A")));
+            b.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(11, "Saved By B")));
+            Assert.Equal(2, a.FlushRecipes());                   // Good Recipe + A
+            Assert.Equal(3, b.FlushRecipes());                   // B switches to the same fallback and reads A's save first
+
+            var fallback = File.ReadAllText(Path.Combine(dir, "recipes.partial.jsonl"));
+            foreach (var name in new[] { "Good Recipe", "Saved By A", "Saved By B" }) Assert.Contains(name, fallback);
+            Assert.Equal(original, File.ReadAllText(main));      // the damaged original is untouched
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public void A_save_waits_for_another_run_that_is_saving_and_reports_a_failure_if_it_never_finishes()
     {
         var dir = TempFolder();

@@ -606,6 +606,28 @@ public sealed class CollectorEngine : IDisposable
                 return 0;      // recipes.jsonl cannot be read right now: it is left exactly as it is
             }
 
+            // A recipes.jsonl that held damaged lines is copied aside before it is rewritten without them. If that copy cannot be
+            // made, the original is NOT replaced (its damaged lines would be lost for good): this save goes to the fallback file,
+            // and the fallback files are re-read first, because another run may have switched to the same one.
+            if (!_recipesLoadFailed && _recipesDamaged && !_recipesBackupMade && File.Exists(RecipesPath))
+            {
+                try
+                {
+                    File.Copy(RecipesPath, RecipesPath + $".damaged-{DateTime.Now:yyyyMMdd-HHmmss}", overwrite: false);
+                    _recipesBackupMade = true;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _recipesLoadFailed = true;           // from now on this run writes the fallback file only
+                    Report($"Could not copy the damaged recipes.jsonl aside ({ex.Message}); it will not be replaced. This run's recipes are saved to {_recipesFallbackName}.");
+                    if (!RefreshRecipesFromFallbackFiles())
+                    {
+                        RecipeWriteFailed = true;
+                        return 0;
+                    }
+                }
+            }
+
             var orphanUpdates = OrphanDetailUpdates();
             if (_recipes.Count == 0 && orphanUpdates.Count == 0) return 0;
 
@@ -632,23 +654,6 @@ public sealed class CollectorEngine : IDisposable
             var path = Path.Combine(OutputFolder, _recipesLoadFailed ? _recipesFallbackName : "recipes.jsonl");
             try
             {
-                // A recipes.jsonl that held damaged lines is copied aside before it is rewritten without them. If that copy cannot be
-                // made, the original is NOT replaced (its damaged lines would be lost for good): this save goes to the fallback file.
-                if (_recipesDamaged && !_recipesBackupMade && !_recipesLoadFailed && File.Exists(path))
-                {
-                    try
-                    {
-                        File.Copy(path, path + $".damaged-{DateTime.Now:yyyyMMdd-HHmmss}", overwrite: false);
-                        _recipesBackupMade = true;
-                    }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                    {
-                        _recipesLoadFailed = true;           // from now on this run writes the fallback file only
-                        path = Path.Combine(OutputFolder, _recipesFallbackName);
-                        Report($"Could not copy the damaged recipes.jsonl aside ({ex.Message}); it will not be replaced. This run's recipes are saved to {_recipesFallbackName}.");
-                    }
-                }
-
                 var temp = path + ".tmp";
                 try
                 {
@@ -720,16 +725,33 @@ public sealed class CollectorEngine : IDisposable
     {
         try
         {
+            var own = Path.GetFullPath(Path.Combine(OutputFolder, _recipesFallbackName));
             foreach (var file in RecipePartialFiles())              // oldest first: a newer fallback wins, ingredients are kept
             {
-                foreach (var (id, line) in ReadRecipeLines(file, out _))
+                Dictionary<uint, string> lines;
+                try
+                {
+                    lines = ReadRecipeLines(file, out _);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // A fallback file this run is NOT going to write can simply be left out: it stays as it is. The one it is going to
+                    // replace must be read, or what another run saved there would be lost, so then the save waits and is retried.
+                    if (string.Equals(Path.GetFullPath(file), own, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Report("Cannot read the fallback recipe file to merge with it: " + ex.Message + ". It is left as it is and saved again next time.");
+                        return false;
+                    }
+                    continue;
+                }
+                foreach (var (id, line) in lines)
                     _recipesOnDisk[id] = MergeRecipeLines(_recipesOnDisk.GetValueOrDefault(id), line);
             }
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Report("Cannot read the fallback recipe file to merge with it: " + ex.Message + ". It is left as it is and saved again next time.");
+            Report("Cannot list the fallback recipe files: " + ex.Message + ". Saved again next time.");
             return false;
         }
     }
