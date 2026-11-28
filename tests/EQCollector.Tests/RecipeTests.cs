@@ -691,6 +691,38 @@ public class RecipeTests
     }
 
     [Fact]
+    public void Unsaved_ingredients_stay_pending_when_a_fallback_write_succeeds_for_another_recipe()
+    {
+        var dir = TempFolder();
+        var main = Path.Combine(dir, "recipes.jsonl");
+        FileStream? gate = null;
+        try
+        {
+            File.WriteAllLines(main, new[] { RecipeLine(74393, "Forlorn Wrist Armor (Sewing)") });         // metadata for this recipe exists only here
+            gate = new FileStream(main, FileMode.Open, FileAccess.Read, FileShare.None);
+            try { File.ReadAllText(main); gate.Dispose(); return; }                                          // not enforced on this platform: nothing to test
+            catch (IOException) { }
+
+            using var engine = new CollectorEngine(dir);
+            engine.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Convert.FromHexString(RealWristArmorDetails)));   // ingredients with nowhere to go yet
+            engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(10, "Another Recipe")));                      // and a recipe that can be saved to the fallback
+
+            Assert.Equal(1, engine.FlushRecipes());                          // the fallback write itself works
+            Assert.True(engine.RecipeWriteFailed);                           // but the ingredients are not saved, so this is not a success
+            Assert.Contains("Another Recipe", File.ReadAllText(Path.Combine(dir, "recipes.partial.jsonl")));
+
+            gate.Dispose();                                                  // recipes.jsonl readable again: the retry applies them
+            Assert.Equal(2, engine.FlushRecipes());
+            Assert.False(engine.RecipeWriteFailed);
+            var text = File.ReadAllText(main);
+            Assert.Contains("Sewing Needle", text);
+            Assert.Contains("Another Recipe", text);
+            Assert.False(File.Exists(Path.Combine(dir, "recipes.partial.jsonl")));
+        }
+        finally { gate?.Dispose(); Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public void A_save_waits_for_another_run_that_is_saving_and_reports_a_failure_if_it_never_finishes()
     {
         var dir = TempFolder();

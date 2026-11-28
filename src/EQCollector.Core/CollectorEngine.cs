@@ -674,7 +674,7 @@ public sealed class CollectorEngine : IDisposable
                 // Ingredient lists whose recipe is on file only in an unreadable recipes.jsonl cannot be applied yet. That is not "nothing
                 // to save": they stay pending and the save is reported as failed. (With a readable folder and no matching recipe they
                 // are skipped, because there is no name or trivial to write the recipe with.)
-                if (_recipesLoadFailed && _recipes.OrphanDetails.Any(o => o.Value.Count > 0 && !_orphanCommitted.ContainsKey(o.Key) && !_recipesOnDisk.ContainsKey(o.Key)))
+                if (HasUnappliedIngredients())
                 {
                     RecipeWriteFailed = true;
                     Report("Cannot apply the ingredients found: the recipes they belong to are in recipes.jsonl, which cannot be read right now. They are saved at the next save if it can be read by then.");
@@ -736,9 +736,18 @@ public sealed class CollectorEngine : IDisposable
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* merged again next time, and recipes.jsonl wins over it */ }
                     }
                 }
+                _recipesNextAutoSave = Now() + (long)(AutoSaveInterval.TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
+                if (HasUnappliedIngredients())
+                {
+                    // What was written is safe, but ingredients found this run could not be applied (their recipes are on file only in the
+                    // unreadable recipes.jsonl). They stay pending, so the next save retries them and a command-line run does not report success.
+                    _recipesDirty = true;
+                    RecipeWriteFailed = true;
+                    Report("Some ingredients found could not be saved yet: their recipes are in recipes.jsonl, which cannot be read right now. They are saved at the next save if it can be read by then.");
+                    return merged.Count;
+                }
                 _recipesDirty = false;
                 RecipeWriteFailed = false;
-                _recipesNextAutoSave = Now() + (long)(AutoSaveInterval.TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
                 return merged.Count;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -749,6 +758,11 @@ public sealed class CollectorEngine : IDisposable
             }
         }
     }
+
+    /// <summary>Ingredient lists found for recipes that are on file only in a recipes.jsonl that cannot be read right now, so they have
+    /// nowhere to be applied yet. With a readable folder and no matching recipe they are simply skipped (there is no name or trivial to write).</summary>
+    private bool HasUnappliedIngredients() =>
+        _recipesLoadFailed && _recipes.OrphanDetails.Any(o => o.Value.Count > 0 && !_orphanCommitted.ContainsKey(o.Key) && !_recipesOnDisk.ContainsKey(o.Key));
 
     /// <summary>True when the last attempt to save recipes failed (as opposed to there being nothing to save). A command-line run uses it for its exit code.</summary>
     public bool RecipeWriteFailed { get; private set; }
