@@ -657,6 +657,15 @@ public sealed class CollectorEngine : IDisposable
             bool foldedFallbacks = !_recipesLoadFailed && _partialsIncluded.Count > 0;      // recipes.jsonl is to take over what they hold
             if (pendingOwn.Count == 0 && orphanUpdates.Count == 0 && !foldedFallbacks)
             {
+                // Ingredient lists whose recipe is on file only in an unreadable recipes.jsonl cannot be applied yet. That is not "nothing
+                // to save": they stay pending and the save is reported as failed. (With a readable folder and no matching recipe they
+                // are skipped, because there is no name or trivial to write the recipe with.)
+                if (_recipesLoadFailed && _recipes.OrphanDetails.Any(o => o.Value.Count > 0 && !_orphanCommitted.ContainsKey(o.Key) && !_recipesOnDisk.ContainsKey(o.Key)))
+                {
+                    RecipeWriteFailed = true;
+                    Report("Cannot apply the ingredients found: the recipes they belong to are in recipes.jsonl, which cannot be read right now. They are saved at the next save if it can be read by then.");
+                    return 0;
+                }
                 _recipesDirty = false;                 // everything this run found is already in the file
                 RecipeWriteFailed = false;
                 return _recipesOnDisk.Count;

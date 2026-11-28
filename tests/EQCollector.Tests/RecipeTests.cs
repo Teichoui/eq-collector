@@ -625,6 +625,46 @@ public class RecipeTests
     }
 
     [Fact]
+    public void Ingredients_that_cannot_be_applied_because_recipes_jsonl_is_unreadable_are_reported_as_a_failed_save()
+    {
+        var dir = TempFolder();
+        var main = Path.Combine(dir, "recipes.jsonl");
+        FileStream? gate = null;
+        try
+        {
+            File.WriteAllLines(main, new[] { RecipeLine(74393, "Forlorn Wrist Armor (Sewing)") });         // the recipe's metadata exists only here
+            gate = new FileStream(main, FileMode.Open, FileAccess.Read, FileShare.None);
+            try { File.ReadAllText(main); gate.Dispose(); return; }                                          // not enforced on this platform: nothing to test
+            catch (IOException) { }
+
+            using var engine = new CollectorEngine(dir);
+            engine.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Convert.FromHexString(RealWristArmorDetails)));
+            Assert.Equal(0, engine.FlushRecipes());
+            Assert.True(engine.RecipeWriteFailed);                                                           // a command-line run would exit non-zero
+
+            gate.Dispose();                                                                                  // readable again: the same ingredients are now saved
+            Assert.Equal(1, engine.FlushRecipes());
+            Assert.False(engine.RecipeWriteFailed);
+            Assert.Contains("Sewing Needle", File.ReadAllText(main));
+        }
+        finally { gate?.Dispose(); Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Ingredients_for_a_recipe_that_is_nowhere_on_file_are_skipped_without_a_failure()
+    {
+        var dir = TempFolder();
+        try
+        {
+            using var engine = new CollectorEngine(dir);
+            engine.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Convert.FromHexString(RealWristArmorDetails)));
+            Assert.Equal(0, engine.FlushRecipes());                 // nothing to write: no name, trivial or container for this recipe
+            Assert.False(engine.RecipeWriteFailed);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public void A_save_waits_for_another_run_that_is_saving_and_reports_a_failure_if_it_never_finishes()
     {
         var dir = TempFolder();
