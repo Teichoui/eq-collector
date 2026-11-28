@@ -41,6 +41,7 @@ In the chosen results folder (default `Documents\EQCollector`):
 | `capture-*.pcap` | the raw traffic of a live session (switch off with the checkbox; stops by itself at 2 GB) |
 | `upload-state.json`, `site-manifest.json` | what has been sent to the website and the copy of its list (only when uploading) |
 | `aa.partial*.jsonl`, `aa.jsonl.damaged-*` | safety copies if `aa.jsonl` could not be read or held a damaged line; merged back automatically |
+| `recipes.partial*.jsonl`, `recipes.jsonl.damaged-*` | the same safety copies for `recipes.jsonl`; merged back automatically once it can be written |
 
 Settings are kept in `%AppData%\EQCollector\settings.json`; the upload token is stored encrypted for your Windows user (DPAPI).
 
