@@ -723,6 +723,29 @@ public class RecipeTests
     }
 
     [Fact]
+    public void An_ingredients_only_update_does_not_rewrite_search_data_another_run_corrected()
+    {
+        var dir = TempFolder();
+        try
+        {
+            using var a = new CollectorEngine(dir);
+            using var b = new CollectorEngine(dir);
+            a.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(74393, "Forlorn Wrist Armor (Sewing)", trivial: 100, count: 3)));
+            Assert.Equal(1, a.FlushRecipes());
+            b.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(74393, "Forlorn Wrist Armor (Sewing)", trivial: 200, count: 3)));    // another run saves a correction
+            Assert.Equal(1, b.FlushRecipes());
+
+            a.OnApp(Pkt(RecipeFinder.KnownDetailsOpcode, Convert.FromHexString(RealWristArmorDetails)));                      // A now receives only the ingredients
+            Assert.Equal(1, a.FlushRecipes());
+
+            var line = File.ReadAllLines(Path.Combine(dir, "recipes.jsonl")).Single();
+            Assert.Contains("\"trivial\":200", line);                       // the correction stands
+            Assert.Contains("Sewing Needle", line);                         // and the ingredients were added to it
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public void A_save_waits_for_another_run_that_is_saving_and_reports_a_failure_if_it_never_finishes()
     {
         var dir = TempFolder();
