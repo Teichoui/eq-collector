@@ -457,12 +457,18 @@ public sealed class CollectorEngine : IDisposable
             {
                 // Fallback files left by earlier failed runs keep what they have: this run's recipes are added to them, never
                 // written over them. (A fallback file that cannot be read makes this run write a file of its own.)
-                foreach (var file in RecipePartialFiles()) foreach (var (id, line) in ReadRecipeLines(file, out _)) _recipesOnDisk[id] = MergeRecipeLines(_recipesOnDisk.GetValueOrDefault(id), line);
+                foreach (var file in RecipePartialFiles())
+                {
+                    var lines = ReadRecipeLines(file, out int damaged);
+                    foreach (var (id, line) in lines) _recipesOnDisk[id] = MergeRecipeLines(_recipesOnDisk.GetValueOrDefault(id), line);
+                    // This run writes recipes.partial.jsonl: a damaged one is copied aside first, or this run writes a file of its own.
+                    if (!BackUpDamagedFallback(file, damaged) && string.Equals(Path.GetFileName(file), _recipesFallbackName, StringComparison.OrdinalIgnoreCase)) UseUniqueFallbackName();
+                }
             }
             catch (Exception inner) when (inner is IOException or UnauthorizedAccessException)
             {
                 _recipesOnDisk.Clear();
-                _recipesFallbackName = $"recipes.partial-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid().ToString("N")[..6]}.jsonl";
+                UseUniqueFallbackName();
             }
             Report("Could not read the existing recipes.jsonl: " + ex.Message + ". It will not be replaced; this run's recipes are saved to " + _recipesFallbackName + ".");
             return;
@@ -495,20 +501,7 @@ public sealed class CollectorEngine : IDisposable
 
                 // A fallback with damaged lines is deleted once its good lines are in recipes.jsonl, so it is copied aside first, as
                 // recipes.jsonl is. If that copy cannot be made the file is kept (its good lines are merged again next time).
-                if (damaged > 0 && !_partialsBackedUp.Contains(file))
-                {
-                    try
-                    {
-                        File.Copy(file, file + $".damaged-{DateTime.Now:yyyyMMdd-HHmmss}", overwrite: false);
-                        _partialsBackedUp.Add(file);
-                        Report($"{damaged:N0} damaged line(s) in {Path.GetFileName(file)} are left out; the original is copied to a .damaged file before it is removed.");
-                    }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                    {
-                        Report($"{Path.GetFileName(file)} has {damaged:N0} damaged line(s) and could not be copied aside ({ex.Message}); it is kept as it is.");
-                        continue;
-                    }
-                }
+                if (!BackUpDamagedFallback(file, damaged)) continue;
                 if (_partialsIncluded.Add(file) && _partialsAnnounced.Add(file)) _log?.Invoke($"{lines.Count:N0} recipes from {Path.GetFileName(file)} will be merged into recipes.jsonl.");
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -517,6 +510,29 @@ public sealed class CollectorEngine : IDisposable
             }
         }
     }
+
+    /// <summary>Copies a fallback file that held damaged lines aside before anything removes or overwrites it. True when it is safe to
+    /// go on (nothing was damaged, a copy exists already, or the copy was made); false when the copy could not be made.</summary>
+    private bool BackUpDamagedFallback(string file, int damaged)
+    {
+        if (damaged == 0 || _partialsBackedUp.Contains(file)) return true;
+        try
+        {
+            File.Copy(file, file + $".damaged-{DateTime.Now:yyyyMMdd-HHmmss}", overwrite: false);
+            _partialsBackedUp.Add(file);
+            Report($"{damaged:N0} damaged line(s) in {Path.GetFileName(file)} are left out; the original is copied to a .damaged file before it is replaced or removed.");
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Report($"{Path.GetFileName(file)} has {damaged:N0} damaged line(s) and could not be copied aside ({ex.Message}); it is kept as it is.");
+            return false;
+        }
+    }
+
+    /// <summary>A fresh fallback file name for this run, used when the one it would write has damaged lines that could not be copied aside.</summary>
+    private void UseUniqueFallbackName() =>
+        _recipesFallbackName = $"recipes.partial-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid().ToString("N")[..6]}.jsonl";
 
     /// <summary>Every recipe fallback file in the results folder (recipes.partial.jsonl and the uniquely named ones), oldest first.</summary>
     private IEnumerable<string> RecipePartialFiles() => Directory.EnumerateFiles(OutputFolder, "recipes.partial*.jsonl").OrderBy(File.GetLastWriteTimeUtc).ToList();
@@ -797,9 +813,10 @@ public sealed class CollectorEngine : IDisposable
             foreach (var file in RecipePartialFiles())
             {
                 Dictionary<uint, string> lines;
+                int damagedLines;
                 try
                 {
-                    lines = ReadRecipeLines(file, out _);
+                    lines = ReadRecipeLines(file, out damagedLines);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -812,6 +829,12 @@ public sealed class CollectorEngine : IDisposable
                 }
                 foreach (var (id, line) in lines)
                     _recipesOnDisk[id] = MergeRecipeLines(_recipesOnDisk.GetValueOrDefault(id), line);
+                // the file this run is about to replace must be safe first: copied aside, or this run switches to a file of its own
+                if (!BackUpDamagedFallback(file, damagedLines) && string.Equals(Path.GetFullPath(file), own, StringComparison.OrdinalIgnoreCase))
+                {
+                    UseUniqueFallbackName();
+                    own = Path.GetFullPath(Path.Combine(OutputFolder, _recipesFallbackName));
+                }
             }
             return true;
         }

@@ -917,6 +917,64 @@ public class RecipeTests
     }
 
     [Fact]
+    public void A_damaged_fallback_that_this_run_replaces_while_recipes_jsonl_is_unreadable_is_copied_aside()
+    {
+        var dir = TempFolder();
+        var main = Path.Combine(dir, "recipes.jsonl");
+        var partial = Path.Combine(dir, "recipes.partial.jsonl");
+        FileStream? gate = null;
+        try
+        {
+            File.WriteAllLines(main, new[] { RecipeLine(1, "Old Recipe") });
+            File.WriteAllLines(partial, new[] { RecipeLine(20, "Good In Fallback"), "{ this fallback line is damaged" });
+            gate = new FileStream(main, FileMode.Open, FileAccess.Read, FileShare.None);
+            try { File.ReadAllText(main); gate.Dispose(); return; }                                          // not enforced on this platform: nothing to test
+            catch (IOException) { }
+
+            using var engine = new CollectorEngine(dir);
+            engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(21, "New Recipe")));
+            Assert.Equal(2, engine.FlushRecipes());                                                          // the fallback is replaced with the good lines + this run's
+
+            var text = File.ReadAllText(partial);
+            Assert.Contains("Good In Fallback", text);
+            Assert.DoesNotContain("this fallback line is damaged", text);
+            var copy = Directory.GetFiles(dir, "recipes.partial.jsonl.damaged-*").Single();
+            Assert.Contains("this fallback line is damaged", File.ReadAllText(copy));                      // so the damaged line still exists somewhere
+        }
+        finally { gate?.Dispose(); Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void A_damaged_fallback_that_cannot_be_copied_aside_is_not_overwritten_a_unique_file_is_used()
+    {
+        var dir = TempFolder();
+        var main = Path.Combine(dir, "recipes.jsonl");
+        var partial = Path.Combine(dir, "recipes.partial.jsonl");
+        FileStream? gate = null;
+        try
+        {
+            File.WriteAllLines(main, new[] { RecipeLine(1, "Old Recipe") });
+            File.WriteAllLines(partial, new[] { RecipeLine(20, "Good In Fallback"), "{ this fallback line is damaged" });
+            var original = File.ReadAllText(partial);
+            for (int i = -2; i <= 5; i++) File.WriteAllText(partial + ".damaged-" + DateTime.Now.AddSeconds(i).ToString("yyyyMMdd-HHmmss"), "taken");   // no copy can be made
+            gate = new FileStream(main, FileMode.Open, FileAccess.Read, FileShare.None);
+            try { File.ReadAllText(main); gate.Dispose(); return; }
+            catch (IOException) { }
+
+            using var engine = new CollectorEngine(dir);
+            engine.OnApp(Pkt(RecipeFinder.KnownReplyOpcode, Reply(21, "New Recipe")));
+            Assert.Equal(2, engine.FlushRecipes());
+
+            Assert.Equal(original, File.ReadAllText(partial));                                               // the damaged fallback is left untouched
+            var own = Directory.GetFiles(dir, "recipes.partial-*.jsonl").Single();                           // this run wrote a file of its own
+            var text = File.ReadAllText(own);
+            Assert.Contains("Good In Fallback", text);
+            Assert.Contains("New Recipe", text);
+        }
+        finally { gate?.Dispose(); Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public void A_save_waits_for_another_run_that_is_saving_and_reports_a_failure_if_it_never_finishes()
     {
         var dir = TempFolder();
